@@ -1,0 +1,109 @@
+import SwiftUI
+import AppKit
+
+@main
+struct immacApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @State private var appState = AppState()
+
+    init() {
+        if CommandLine.arguments.contains("--self-test") {
+            let semaphore = DispatchSemaphore(value: 0)
+            var exitCode: Int32 = 1
+            Task { @MainActor in
+                exitCode = await SelfTestRunner.run()
+                semaphore.signal()
+            }
+            while semaphore.wait(timeout: .now() + 0.01) == .timedOut {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            Foundation.exit(exitCode)
+        }
+    }
+
+    var body: some Scene {
+        Window("immac", id: "main") {
+            RootBootstrapView(appState: appState, appDelegate: appDelegate)
+        }
+        .windowToolbarStyle(.unified(showsTitle: false))
+        Settings {
+            SettingsWindowView(appState: appState)
+        }
+        .commands {
+            CommandMenu("View") {
+                Toggle(
+                    "Group by Month",
+                    isOn: Binding(
+                        get: { appState.settings.groupByMonth },
+                        set: { appState.settings.groupByMonth = $0 }
+                    )
+                )
+                .keyboardShortcut("g", modifiers: [.command, .option])
+            }
+            CommandMenu("Library") {
+                Button("Sync Now") {
+                    Task { await appState.performDeltaSync() }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+
+                Button("Select Media to Upload…") {
+                    appState.onOpenUploadPicker?()
+                }
+                .keyboardShortcut("u", modifiers: .command)
+                .disabled(!appState.capabilities.canUpload)
+
+                Button("Search") {
+                    appState.focusSearchTrigger += 1
+                }
+                .keyboardShortcut("f", modifiers: .command)
+
+                Divider()
+
+                Button("Select All") {
+                    appState.gridBridge.selectAll()
+                }
+                .keyboardShortcut("a", modifiers: .command)
+            }
+        }
+    }
+}
+
+private struct RootBootstrapView: View {
+    @Bindable var appState: AppState
+    let appDelegate: AppDelegate
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Group {
+            if appState.isCheckingSession {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("Connecting to Immich…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(minWidth: 560, minHeight: 500)
+            } else if appState.credentials != nil {
+                MainWindowView(appState: appState)
+            } else {
+                OnboardingLoginView { creds, user, caps, storage in
+                    Task {
+                        await appState.handleAuthenticated(
+                            credentials: creds,
+                            user: user,
+                            capabilities: caps,
+                            storage: storage
+                        )
+                    }
+                }
+            }
+        }
+        .task {
+            appState.onOpenMainWindow = {
+                openWindow(id: "main")
+            }
+            appDelegate.attach(appState: appState)
+            await appState.bootstrapIfNeeded()
+        }
+    }
+}

@@ -1,0 +1,859 @@
+import Foundation
+
+enum ImmichAPIError: LocalizedError, Sendable {
+    case invalidServerURL(String)
+    case missingCredentials
+    case unreachable(String)
+    case invalidResponse
+    case unauthorized(String)
+    case forbidden(String)
+    case notFound(String)
+    case httpError(statusCode: Int, message: String)
+    case decodingError(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidServerURL(let raw):
+            return "Invalid server address: \(raw)"
+        case .missingCredentials:
+            return "Not signed in to an Immich server."
+        case .unreachable(let msg):
+            return "Could not reach server: \(msg)"
+        case .invalidResponse:
+            return "The server returned an unexpected response."
+        case .unauthorized(let msg):
+            return msg.isEmpty ? "Invalid credentials or expired session." : msg
+        case .forbidden(let msg):
+            return msg.isEmpty ? "Your account or API key lacks permission for this action." : msg
+        case .notFound(let msg):
+            return msg.isEmpty ? "The requested resource was not found on the server." : msg
+        case .httpError(let code, let msg):
+            return msg.isEmpty ? "Server returned HTTP \(code)." : "HTTP \(code): \(msg)"
+        case .decodingError(let msg):
+            return "Failed to decode server response: \(msg)"
+        }
+    }
+}
+
+final class UploadProgressRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handlers: [Int: @Sendable (Int64, Int64) -> Void] = [:]
+
+    func register(taskIdentifier: Int, handler: @escaping @Sendable (Int64, Int64) -> Void) {
+        lock.lock()
+        handlers[taskIdentifier] = handler
+        lock.unlock()
+    }
+
+    func unregister(taskIdentifier: Int) {
+        lock.lock()
+        handlers.removeValue(forKey: taskIdentifier)
+        lock.unlock()
+    }
+
+    func report(taskIdentifier: Int, sent: Int64, total: Int64) {
+        lock.lock()
+        let handler = handlers[taskIdentifier]
+        lock.unlock()
+        handler?(sent, total)
+    }
+}
+
+final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    let registry = UploadProgressRegistry()
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        registry.report(
+            taskIdentifier: task.taskIdentifier,
+            sent: totalBytesSent,
+            total: totalBytesExpectedToSend
+        )
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        registry.unregister(taskIdentifier: task.taskIdentifier)
+    }
+}
+
+actor ImmichAPIClient {
+    private let session: URLSession
+    private let uploadDelegate: UploadProgressDelegate
+    private let decoder: JSONDecoder
+    private let encoder: JSONEncoder
+    private var credentials: StoredCredentials?
+
+    init(credentials: StoredCredentials? = nil) {
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 600
+        config.httpMaximumConnectionsPerHost = 12
+        let delegate = UploadProgressDelegate()
+        self.uploadDelegate = delegate
+        self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        self.decoder = JSONDecoder()
+        self.encoder = JSONEncoder()
+        self.credentials = credentials
+    }
+
+    // MARK: - URL Normalization
+
+    /// Normalizes user input (e.g. `photos.example.com/`, `http://nas:2283/api/`) to `<scheme>://<host>[:port]/api`.
+    nonisolated static func normalizeServerURL(_ raw: String) throws -> URL {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ImmichAPIError.invalidServerURL(raw)
+        }
+        if !trimmed.contains("://") {
+            trimmed = "https://\(trimmed)"
+        }
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        if trimmed.lowercased().hasSuffix("/api") {
+            trimmed = String(trimmed.dropLast(4))
+        }
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        guard var components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = components.host, !host.isEmpty else {
+            throw ImmichAPIError.invalidServerURL(raw)
+        }
+        components.scheme = scheme
+        let basePath = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        components.path = basePath.isEmpty ? "/api" : "/\(basePath)/api"
+        components.query = nil
+        components.fragment = nil
+        guard let url = components.url else {
+            throw ImmichAPIError.invalidServerURL(raw)
+        }
+        return url
+    }
+
+    nonisolated static func displayServerURL(from apiBaseURL: URL) -> String {
+        let str = apiBaseURL.absoluteString
+        if str.hasSuffix("/api") {
+            return String(str.dropLast(4))
+        }
+        return str
+    }
+
+    // MARK: - Credential Management
+
+    func setCredentials(_ credentials: StoredCredentials?) {
+        self.credentials = credentials
+    }
+
+    func currentCredentials() -> StoredCredentials? {
+        credentials
+    }
+
+    func authHeaders() -> [String: String] {
+        credentials?.authHeaders ?? [:]
+    }
+
+    func webSocketURL() throws -> URL {
+        guard let creds = credentials else {
+            throw ImmichAPIError.missingCredentials
+        }
+        guard var comps = URLComponents(url: creds.serverURL, resolvingAgainstBaseURL: false) else {
+            throw ImmichAPIError.invalidServerURL(creds.serverURL.absoluteString)
+        }
+        comps.scheme = (comps.scheme?.lowercased() == "http") ? "ws" : "wss"
+        let basePath = comps.path.hasSuffix("/") ? String(comps.path.dropLast()) : comps.path
+        comps.path = "\(basePath)/socket.io/"
+        comps.queryItems = [
+            URLQueryItem(name: "EIO", value: "4"),
+            URLQueryItem(name: "transport", value: "websocket")
+        ]
+        guard let url = comps.url else {
+            throw ImmichAPIError.invalidServerURL(creds.serverURL.absoluteString)
+        }
+        return url
+    }
+
+    func videoPlaybackURL(assetId: String) throws -> URL {
+        try endpointURL(path: "assets/\(assetId)/video/playback")
+    }
+
+    func originalAssetURL(assetId: String) throws -> URL {
+        try endpointURL(path: "assets/\(assetId)/original")
+    }
+
+    func thumbnailURL(assetId: String, size: String = "thumbnail", cacheKey: String? = nil) throws -> URL {
+        var query = [URLQueryItem(name: "size", value: size)]
+        if let cacheKey, !cacheKey.isEmpty {
+            query.append(URLQueryItem(name: "c", value: cacheKey))
+        }
+        return try endpointURL(path: "assets/\(assetId)/thumbnail", queryItems: query)
+    }
+
+    // MARK: - Request Builder & Retries
+
+    private func endpointURL(path: String, queryItems: [URLQueryItem] = [], baseURLOverride: URL? = nil) throws -> URL {
+        guard let base = baseURLOverride ?? credentials?.serverURL else {
+            throw ImmichAPIError.missingCredentials
+        }
+        let cleanPath = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        var url = base
+        for segment in cleanPath.split(separator: "/") {
+            url.appendPathComponent(String(segment))
+        }
+        if !queryItems.isEmpty {
+            guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+                throw ImmichAPIError.invalidServerURL(url.absoluteString)
+            }
+            comps.queryItems = queryItems
+            guard let finalURL = comps.url else {
+                throw ImmichAPIError.invalidServerURL(url.absoluteString)
+            }
+            return finalURL
+        }
+        return url
+    }
+
+    private func makeRequest(
+        path: String,
+        method: String = "GET",
+        queryItems: [URLQueryItem] = [],
+        body: Data? = nil,
+        contentType: String? = "application/json",
+        baseURLOverride: URL? = nil,
+        extraHeaders: [String: String] = [:],
+        requiresAuth: Bool = true,
+        timeout: TimeInterval = 30
+    ) throws -> URLRequest {
+        let url = try endpointURL(path: path, queryItems: queryItems, baseURLOverride: baseURLOverride)
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = timeout
+        if let contentType, body != nil {
+            request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        }
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if requiresAuth {
+            guard let creds = credentials else {
+                throw ImmichAPIError.missingCredentials
+            }
+            for (k, v) in creds.authHeaders {
+                request.setValue(v, forHTTPHeaderField: k)
+            }
+        }
+        for (k, v) in extraHeaders {
+            request.setValue(v, forHTTPHeaderField: k)
+        }
+        request.httpBody = body
+        return request
+    }
+
+    private func performRaw(
+        _ request: URLRequest,
+        retries: Int = 3
+    ) async throws -> (Data, HTTPURLResponse) {
+        var attempt = 0
+        while true {
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else {
+                    throw ImmichAPIError.invalidResponse
+                }
+                if (200...299).contains(http.statusCode) {
+                    return (data, http)
+                }
+                if attempt < retries && [429, 502, 503, 504].contains(http.statusCode) {
+                    attempt += 1
+                    let backoff = 0.5 * pow(2.0, Double(attempt - 1)) + Double.random(in: 0...0.2)
+                    try await Task.sleep(for: .seconds(backoff))
+                    continue
+                }
+                let serverMsg = Self.extractErrorMessage(from: data)
+                switch http.statusCode {
+                case 401: throw ImmichAPIError.unauthorized(serverMsg)
+                case 403: throw ImmichAPIError.forbidden(serverMsg)
+                case 404: throw ImmichAPIError.notFound(serverMsg)
+                default: throw ImmichAPIError.httpError(statusCode: http.statusCode, message: serverMsg)
+                }
+            } catch let apiError as ImmichAPIError {
+                throw apiError
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlError as URLError {
+                if attempt < retries && Self.isTransientURLError(urlError) {
+                    attempt += 1
+                    let backoff = 0.5 * pow(2.0, Double(attempt - 1)) + Double.random(in: 0...0.2)
+                    try await Task.sleep(for: .seconds(backoff))
+                    continue
+                }
+                throw ImmichAPIError.unreachable(urlError.localizedDescription)
+            }
+        }
+    }
+
+    private func requestJSON<T: Decodable & Sendable>(
+        _ type: T.Type = T.self,
+        path: String,
+        method: String = "GET",
+        queryItems: [URLQueryItem] = [],
+        body: Data? = nil,
+        baseURLOverride: URL? = nil,
+        extraHeaders: [String: String] = [:],
+        requiresAuth: Bool = true,
+        retries: Int = 3
+    ) async throws -> T {
+        let req = try makeRequest(
+            path: path,
+            method: method,
+            queryItems: queryItems,
+            body: body,
+            baseURLOverride: baseURLOverride,
+            extraHeaders: extraHeaders,
+            requiresAuth: requiresAuth
+        )
+        let (data, _) = try await performRaw(req, retries: retries)
+        do {
+            return try decoder.decode(T.self, from: data)
+        } catch {
+            throw ImmichAPIError.decodingError("\(error.localizedDescription) [\(path)]")
+        }
+    }
+
+    private func requestVoid(
+        path: String,
+        method: String = "POST",
+        queryItems: [URLQueryItem] = [],
+        body: Data? = nil,
+        retries: Int = 2
+    ) async throws {
+        let req = try makeRequest(path: path, method: method, queryItems: queryItems, body: body)
+        _ = try await performRaw(req, retries: retries)
+    }
+
+    private static func extractErrorMessage(from data: Data) -> String {
+        guard !data.isEmpty else { return "" }
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let message = obj["message"] as? String { return message }
+            if let messages = obj["message"] as? [String] { return messages.joined(separator: ", ") }
+            if let err = obj["error"] as? String { return err }
+        }
+        return String(data: data.prefix(240), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private static func isTransientURLError(_ error: URLError) -> Bool {
+        switch error.code {
+        case .timedOut, .networkConnectionLost, .cannotConnectToHost, .resourceUnavailable:
+            return true
+        default:
+            return false
+        }
+    }
+
+    // MARK: - Health & Authentication
+
+    func pingServer(baseURL: URL) async throws -> ServerPingResponse {
+        try await requestJSON(
+            ServerPingResponse.self,
+            path: "server/ping",
+            baseURLOverride: baseURL,
+            requiresAuth: false,
+            retries: 1
+        )
+    }
+
+    func fetchServerAbout() async throws -> ServerAboutDTO {
+        try await requestJSON(ServerAboutDTO.self, path: "server/about", retries: 1)
+    }
+
+    func login(baseURL: URL, email: String, password: String) async throws -> LoginResponse {
+        let body = try encoder.encode(LoginRequest(email: email, password: password))
+        return try await requestJSON(
+            LoginResponse.self,
+            path: "auth/login",
+            method: "POST",
+            body: body,
+            baseURLOverride: baseURL,
+            requiresAuth: false,
+            retries: 0
+        )
+    }
+
+    func validateToken() async throws -> Bool {
+        let response = try await requestJSON(
+            ValidateTokenResponse.self,
+            path: "auth/validateToken",
+            method: "POST",
+            retries: 1
+        )
+        return response.authStatus
+    }
+
+    func logout() async throws {
+        try await requestVoid(path: "auth/logout", method: "POST", retries: 0)
+    }
+
+    func fetchCurrentUser(baseURLOverride: URL? = nil, extraHeaders: [String: String] = [:]) async throws -> UserResponseDTO {
+        try await requestJSON(
+            UserResponseDTO.self,
+            path: "users/me",
+            baseURLOverride: baseURLOverride,
+            extraHeaders: extraHeaders,
+            requiresAuth: extraHeaders.isEmpty,
+            retries: 1
+        )
+    }
+
+    func fetchAPIKeyMe(baseURLOverride: URL? = nil, extraHeaders: [String: String] = [:]) async throws -> APIKeyResponseDTO {
+        try await requestJSON(
+            APIKeyResponseDTO.self,
+            path: "api-keys/me",
+            baseURLOverride: baseURLOverride,
+            extraHeaders: extraHeaders,
+            requiresAuth: extraHeaders.isEmpty,
+            retries: 1
+        )
+    }
+
+    func fetchServerStorage() async throws -> ServerStorageDTO {
+        try await requestJSON(ServerStorageDTO.self, path: "server/storage", retries: 1)
+    }
+
+    func unlockSession(pinCode: String) async throws {
+        let body = try encoder.encode(SessionUnlockRequest(pinCode: pinCode, password: nil))
+        try await requestVoid(path: "auth/session/unlock", method: "POST", body: body, retries: 0)
+    }
+
+    func lockSession() async throws {
+        try await requestVoid(path: "auth/session/lock", method: "POST", retries: 0)
+    }
+
+    // MARK: - Sync v2 Stream
+
+    func syncStream(types: [String] = SyncStreamRequest.defaultTypes, reset: Bool = false) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+        let body = try encoder.encode(SyncStreamRequest(types: types, reset: reset ? true : nil))
+        var req = try makeRequest(path: "sync/stream", method: "POST", body: body, timeout: 120)
+        req.setValue("application/jsonlines+json, application/x-ndjson, application/json", forHTTPHeaderField: "Accept")
+        let (bytes, response) = try await session.bytes(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ImmichAPIError.invalidResponse
+        }
+        guard (200...299).contains(http.statusCode) else {
+            var errorData = Data()
+            for try await byte in bytes {
+                errorData.append(byte)
+                if errorData.count > 1024 { break }
+            }
+            let msg = Self.extractErrorMessage(from: errorData)
+            if http.statusCode == 401 { throw ImmichAPIError.unauthorized(msg) }
+            if http.statusCode == 403 { throw ImmichAPIError.forbidden(msg) }
+            throw ImmichAPIError.httpError(statusCode: http.statusCode, message: msg)
+        }
+        return (bytes, http)
+    }
+
+    func fetchSyncAcks() async throws -> [SyncAckDTO] {
+        try await requestJSON([SyncAckDTO].self, path: "sync/ack", retries: 1)
+    }
+
+    func sendSyncAcks(_ acks: [String]) async throws {
+        guard !acks.isEmpty else { return }
+        let body = try encoder.encode(SyncAckRequest(acks: acks))
+        try await requestVoid(path: "sync/ack", method: "POST", body: body, retries: 2)
+    }
+
+    func resetSyncAcks() async throws {
+        try await requestVoid(path: "sync/ack", method: "DELETE", retries: 1)
+    }
+
+    // MARK: - Timeline Buckets
+
+    func fetchTimelineBuckets(
+        size: String? = nil,
+        albumId: String? = nil,
+        personId: String? = nil,
+        tagId: String? = nil,
+        isFavorite: Bool? = nil,
+        isTrashed: Bool? = nil,
+        isArchived: Bool? = nil,
+        visibility: String? = nil,
+        withStacked: Bool? = nil
+    ) async throws -> [TimelineBucketInfoDTO] {
+        var query: [URLQueryItem] = []
+        if let size { query.append(URLQueryItem(name: "size", value: size)) }
+        if let albumId { query.append(URLQueryItem(name: "albumId", value: albumId)) }
+        if let personId { query.append(URLQueryItem(name: "personId", value: personId)) }
+        if let tagId { query.append(URLQueryItem(name: "tagId", value: tagId)) }
+        if let withStacked { query.append(URLQueryItem(name: "withStacked", value: withStacked ? "true" : "false")) }
+        // Immich v3 note: omit isArchived/isTrashed when querying albumId.
+        if albumId == nil {
+            if let isFavorite { query.append(URLQueryItem(name: "isFavorite", value: isFavorite ? "true" : "false")) }
+            if let isTrashed { query.append(URLQueryItem(name: "isTrashed", value: isTrashed ? "true" : "false")) }
+            if let visibility {
+                query.append(URLQueryItem(name: "visibility", value: visibility))
+            } else if let isArchived {
+                query.append(URLQueryItem(name: "isArchived", value: isArchived ? "true" : "false"))
+            }
+        }
+        return try await requestJSON([TimelineBucketInfoDTO].self, path: "timeline/buckets", queryItems: query)
+    }
+
+    func fetchTimelineBucket(
+        timeBucket: String,
+        size: String? = nil,
+        albumId: String? = nil,
+        personId: String? = nil,
+        tagId: String? = nil,
+        isFavorite: Bool? = nil,
+        isTrashed: Bool? = nil,
+        isArchived: Bool? = nil,
+        visibility: String? = nil,
+        withStacked: Bool? = nil
+    ) async throws -> TimelineBucketPayload {
+        var query: [URLQueryItem] = [
+            URLQueryItem(name: "timeBucket", value: timeBucket)
+        ]
+        if let size { query.append(URLQueryItem(name: "size", value: size)) }
+        if let albumId { query.append(URLQueryItem(name: "albumId", value: albumId)) }
+        if let personId { query.append(URLQueryItem(name: "personId", value: personId)) }
+        if let tagId { query.append(URLQueryItem(name: "tagId", value: tagId)) }
+        if let withStacked { query.append(URLQueryItem(name: "withStacked", value: withStacked ? "true" : "false")) }
+        if albumId == nil {
+            if let isFavorite { query.append(URLQueryItem(name: "isFavorite", value: isFavorite ? "true" : "false")) }
+            if let isTrashed { query.append(URLQueryItem(name: "isTrashed", value: isTrashed ? "true" : "false")) }
+            if let visibility {
+                query.append(URLQueryItem(name: "visibility", value: visibility))
+            } else if let isArchived {
+                query.append(URLQueryItem(name: "isArchived", value: isArchived ? "true" : "false"))
+            }
+        }
+        let req = try makeRequest(path: "timeline/bucket", queryItems: query)
+        let (data, _) = try await performRaw(req)
+        return try TimelineBucketPayload.decode(from: data, timeBucket: timeBucket)
+    }
+
+    // MARK: - Assets
+
+    func fetchAsset(id: String) async throws -> AssetResponseDTO {
+        try await requestJSON(AssetResponseDTO.self, path: "assets/\(id)")
+    }
+
+    func updateAsset(id: String, update: AssetUpdateRequest) async throws -> AssetResponseDTO {
+        let body = try encoder.encode(update)
+        return try await requestJSON(AssetResponseDTO.self, path: "assets/\(id)", method: "PUT", body: body)
+    }
+
+    func bulkUpdateAssets(_ update: BulkAssetUpdateRequest) async throws {
+        let body = try encoder.encode(update)
+        try await requestVoid(path: "assets", method: "PUT", body: body)
+    }
+
+    func deleteAssets(ids: [String], force: Bool = false) async throws {
+        let body = try encoder.encode(DeleteAssetsRequest(ids: ids, force: force))
+        try await requestVoid(path: "assets", method: "DELETE", body: body, retries: 1)
+    }
+
+    func fetchThumbnailData(assetId: String, size: String = "thumbnail", cacheKey: String? = nil) async throws -> Data {
+        var query = [URLQueryItem(name: "size", value: size)]
+        if let cacheKey, !cacheKey.isEmpty {
+            query.append(URLQueryItem(name: "c", value: cacheKey))
+        }
+        var req = try makeRequest(path: "assets/\(assetId)/thumbnail", queryItems: query)
+        req.setValue("image/webp, image/jpeg, image/png, image/*, */*;q=0.8", forHTTPHeaderField: "Accept")
+        let (data, _) = try await performRaw(req, retries: 2)
+        return data
+    }
+
+    func fetchOriginalData(assetId: String) async throws -> Data {
+        var req = try makeRequest(path: "assets/\(assetId)/original", timeout: 180)
+        req.setValue("*/*", forHTTPHeaderField: "Accept")
+        let (data, _) = try await performRaw(req, retries: 1)
+        return data
+    }
+
+    func downloadOriginalToFile(assetId: String, destinationURL: URL) async throws -> URL {
+        var req = try makeRequest(path: "assets/\(assetId)/original", timeout: 600)
+        req.setValue("*/*", forHTTPHeaderField: "Accept")
+        let (tempURL, response) = try await session.download(for: req)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw ImmichAPIError.invalidResponse
+        }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path) {
+            try fm.removeItem(at: destinationURL)
+        }
+        try fm.moveItem(at: tempURL, to: destinationURL)
+        return destinationURL
+    }
+
+    func downloadArchive(assetIds: [String], destinationURL: URL) async throws -> URL {
+        let body = try encoder.encode(DownloadArchiveRequest(assetIds: assetIds))
+        var req = try makeRequest(path: "download/archive", method: "POST", body: body, timeout: 600)
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+        let (tempURL, response) = try await session.download(for: req)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw ImmichAPIError.invalidResponse
+        }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path) {
+            try fm.removeItem(at: destinationURL)
+        }
+        try fm.moveItem(at: tempURL, to: destinationURL)
+        return destinationURL
+    }
+
+    func fetchDownloadInfo(assetIds: [String]) async throws -> DownloadInfoResponse {
+        let body = try encoder.encode(DownloadInfoRequest(assetIds: assetIds))
+        return try await requestJSON(DownloadInfoResponse.self, path: "download/info", method: "POST", body: body)
+    }
+
+    // MARK: - Uploads
+
+    func bulkUploadCheck(_ items: [BulkUploadCheckItem]) async throws -> BulkUploadCheckResponse {
+        let body = try encoder.encode(BulkUploadCheckRequest(assets: items))
+        return try await requestJSON(BulkUploadCheckResponse.self, path: "assets/bulk-upload-check", method: "POST", body: body)
+    }
+
+    /// Streams a pre-built `multipart/form-data` temporary file directly from disk with zero full-file RAM buffering.
+    func uploadMultipartFile(
+        fileURL: URL,
+        boundary: String,
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void
+    ) async throws -> AssetUploadResponse {
+        let url = try endpointURL(path: "assets")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 3600
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let creds = credentials else {
+            throw ImmichAPIError.missingCredentials
+        }
+        for (k, v) in creds.authHeaders {
+            request.setValue(v, forHTTPHeaderField: k)
+        }
+
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+           let size = attrs[.size] as? NSNumber {
+            request.setValue(size.stringValue, forHTTPHeaderField: "Content-Length")
+        }
+
+        let delegate = self.uploadDelegate
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = self.session.uploadTask(with: request, fromFile: fileURL) { data, response, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                    guard let http = response as? HTTPURLResponse else {
+                        continuation.resume(throwing: ImmichAPIError.invalidResponse)
+                        return
+                    }
+                    guard (200...299).contains(http.statusCode) else {
+                        let msg = Self.extractErrorMessage(from: data ?? Data())
+                        continuation.resume(throwing: ImmichAPIError.httpError(statusCode: http.statusCode, message: msg))
+                        return
+                    }
+                    guard let data, let decoded = try? self.decoder.decode(AssetUploadResponse.self, from: data) else {
+                        continuation.resume(throwing: ImmichAPIError.decodingError("assets upload"))
+                        return
+                    }
+                    continuation.resume(returning: decoded)
+                }
+                delegate.registry.register(taskIdentifier: task.taskIdentifier, handler: onProgress)
+                task.resume()
+            }
+        } onCancel: {
+            // Task cancellation handled by caller cleanup & task tracking.
+        }
+    }
+
+    // MARK: - Trash
+
+    func restoreTrashAssets(ids: [String]) async throws {
+        let body = try encoder.encode(BulkAssetIdsRequest(ids: ids))
+        try await requestVoid(path: "trash/restore/assets", method: "POST", body: body)
+    }
+
+    func restoreAllTrash() async throws {
+        try await requestVoid(path: "trash/restore", method: "POST")
+    }
+
+    func emptyTrash() async throws {
+        try await requestVoid(path: "trash/empty", method: "POST")
+    }
+
+    // MARK: - Search
+
+    func searchSmart(_ request: SmartSearchRequest) async throws -> SearchResponseDTO {
+        let body = try encoder.encode(request)
+        return try await requestJSON(SearchResponseDTO.self, path: "search/smart", method: "POST", body: body)
+    }
+
+    func searchMetadata(_ request: MetadataSearchRequest) async throws -> SearchResponseDTO {
+        let body = try encoder.encode(request)
+        return try await requestJSON(SearchResponseDTO.self, path: "search/metadata", method: "POST", body: body)
+    }
+
+    func fetchSearchCities() async throws -> [String] {
+        try await requestJSON([String].self, path: "search/cities")
+    }
+
+    // MARK: - Albums
+
+    func fetchAlbums(shared: Bool? = nil) async throws -> [AlbumDTO] {
+        var query: [URLQueryItem] = []
+        if let shared {
+            query.append(URLQueryItem(name: "shared", value: shared ? "true" : "false"))
+        }
+        return try await requestJSON([AlbumDTO].self, path: "albums", queryItems: query)
+    }
+
+    func fetchAlbum(id: String) async throws -> AlbumDTO {
+        try await requestJSON(AlbumDTO.self, path: "albums/\(id)", queryItems: [URLQueryItem(name: "withoutAssets", value: "true")])
+    }
+
+    /// Immich v3 note: `GET /albums/{id}` omits embedded `assets`; fetch via timeline buckets.
+    func fetchAlbumAssets(albumId: String) async throws -> [AssetResponseDTO] {
+        let buckets = try await fetchTimelineBuckets(size: "MONTH", albumId: albumId)
+        var all: [AssetResponseDTO] = []
+        for bucket in buckets {
+            let payload = try await fetchTimelineBucket(timeBucket: bucket.timeBucket, size: "MONTH", albumId: albumId)
+            all.append(contentsOf: payload.normalizedAssets(timeBucket: bucket.timeBucket))
+        }
+        return all
+    }
+
+    func createAlbum(_ req: CreateAlbumRequest) async throws -> AlbumDTO {
+        let body = try encoder.encode(req)
+        return try await requestJSON(AlbumDTO.self, path: "albums", method: "POST", body: body)
+    }
+
+    func updateAlbum(id: String, update: UpdateAlbumRequest) async throws -> AlbumDTO {
+        let body = try encoder.encode(update)
+        return try await requestJSON(AlbumDTO.self, path: "albums/\(id)", method: "PATCH", body: body)
+    }
+
+    func deleteAlbum(id: String) async throws {
+        try await requestVoid(path: "albums/\(id)", method: "DELETE")
+    }
+
+    func addAssetsToAlbum(albumId: String, assetIds: [String]) async throws -> [AlbumAssetResultDTO] {
+        let body = try encoder.encode(AlbumAssetsRequest(ids: assetIds))
+        return try await requestJSON([AlbumAssetResultDTO].self, path: "albums/\(albumId)/assets", method: "PUT", body: body)
+    }
+
+    func removeAssetsFromAlbum(albumId: String, assetIds: [String]) async throws -> [AlbumAssetResultDTO] {
+        let body = try encoder.encode(AlbumAssetsRequest(ids: assetIds))
+        return try await requestJSON([AlbumAssetResultDTO].self, path: "albums/\(albumId)/assets", method: "DELETE", body: body)
+    }
+
+    // MARK: - Partners & Shared Links
+
+    func fetchPartners(direction: String = "shared-by") async throws -> [PartnerDTO] {
+        try await requestJSON([PartnerDTO].self, path: "partners", queryItems: [URLQueryItem(name: "direction", value: direction)])
+    }
+
+    func fetchSharedLinks() async throws -> [SharedLinkDTO] {
+        try await requestJSON([SharedLinkDTO].self, path: "shared-links")
+    }
+
+    func createSharedLink(_ req: CreateSharedLinkRequest) async throws -> SharedLinkDTO {
+        let body = try encoder.encode(req)
+        return try await requestJSON(SharedLinkDTO.self, path: "shared-links", method: "POST", body: body)
+    }
+
+    func updateSharedLink(id: String, req: UpdateSharedLinkRequest) async throws -> SharedLinkDTO {
+        let body = try encoder.encode(req)
+        return try await requestJSON(SharedLinkDTO.self, path: "shared-links/\(id)", method: "PATCH", body: body)
+    }
+
+    func deleteSharedLink(id: String) async throws {
+        try await requestVoid(path: "shared-links/\(id)", method: "DELETE")
+    }
+
+    // MARK: - People & Faces
+
+    func fetchPeople(withHidden: Bool = false) async throws -> PeopleResponseDTO {
+        try await requestJSON(PeopleResponseDTO.self, path: "people", queryItems: [URLQueryItem(name: "withHidden", value: withHidden ? "true" : "false")])
+    }
+
+    func fetchPersonThumbnailData(personId: String) async throws -> Data {
+        var req = try makeRequest(path: "people/\(personId)/thumbnail")
+        req.setValue("image/*", forHTTPHeaderField: "Accept")
+        let (data, _) = try await performRaw(req, retries: 2)
+        return data
+    }
+
+    func updatePerson(id: String, update: PersonUpdateRequest) async throws -> PersonDTO {
+        let body = try encoder.encode(update)
+        return try await requestJSON(PersonDTO.self, path: "people/\(id)", method: "PUT", body: body)
+    }
+
+    func mergePeople(targetId: String, sourceIds: [String]) async throws {
+        let body = try encoder.encode(PersonMergeRequest(ids: sourceIds))
+        try await requestVoid(path: "people/\(targetId)/merge", method: "POST", body: body)
+    }
+
+    func fetchFaces(assetId: String) async throws -> [AssetFaceDTO] {
+        try await requestJSON([AssetFaceDTO].self, path: "faces", queryItems: [URLQueryItem(name: "id", value: assetId)])
+    }
+
+    // MARK: - Map, Memories, Tags, Stacks, Duplicates
+
+    func fetchMapMarkers() async throws -> [MapMarkerDTO] {
+        try await requestJSON([MapMarkerDTO].self, path: "map/markers")
+    }
+
+    func fetchMemories() async throws -> [MemoryDTO] {
+        try await requestJSON([MemoryDTO].self, path: "memories")
+    }
+
+    func fetchTags() async throws -> [TagDTO] {
+        try await requestJSON([TagDTO].self, path: "tags")
+    }
+
+    func createTag(_ req: CreateTagRequest) async throws -> TagDTO {
+        let body = try encoder.encode(req)
+        return try await requestJSON(TagDTO.self, path: "tags", method: "POST", body: body)
+    }
+
+    func tagAssets(tagId: String, assetIds: [String]) async throws {
+        let body = try encoder.encode(BulkAssetIdsRequest(ids: assetIds))
+        try await requestVoid(path: "tags/\(tagId)/assets", method: "PUT", body: body)
+    }
+
+    func untagAssets(tagId: String, assetIds: [String]) async throws {
+        let body = try encoder.encode(BulkAssetIdsRequest(ids: assetIds))
+        try await requestVoid(path: "tags/\(tagId)/assets", method: "DELETE", body: body)
+    }
+
+    func fetchStacks() async throws -> [StackDTO] {
+        try await requestJSON([StackDTO].self, path: "stacks")
+    }
+
+    func fetchDuplicates() async throws -> [DuplicateGroupDTO] {
+        try await requestJSON([DuplicateGroupDTO].self, path: "duplicates")
+    }
+
+    func deleteDuplicateGroup(id: String) async throws {
+        try await requestVoid(path: "duplicates/\(id)", method: "DELETE")
+    }
+
+    func fetchLockedAssets() async throws -> [AssetResponseDTO] {
+        let buckets = try await fetchTimelineBuckets(size: "MONTH", visibility: "locked")
+        var all: [AssetResponseDTO] = []
+        for bucket in buckets {
+            let payload = try await fetchTimelineBucket(timeBucket: bucket.timeBucket, size: "MONTH", visibility: "locked")
+            all.append(contentsOf: payload.normalizedAssets(timeBucket: bucket.timeBucket))
+        }
+        return all
+    }
+}

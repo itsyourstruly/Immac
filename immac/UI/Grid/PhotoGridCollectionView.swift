@@ -1,0 +1,1574 @@
+import SwiftUI
+import AppKit
+import CoreGraphics
+import AVFoundation
+import UniformTypeIdentifiers
+
+// MARK: - Drag-Out Promise Support Hook
+
+@MainActor
+protocol GridDragExportProviding: AnyObject {
+    func filePromiseProvider(for asset: AssetRecord) -> NSFilePromiseProvider?
+}
+
+// MARK: - Scrollerless NSScrollView (Permanently Hides AppKit System Scroller)
+
+final class HiddenScroller: NSScroller {
+    override class func scrollerWidth(for controlSize: NSControl.ControlSize, scrollerStyle: NSScroller.Style) -> CGFloat {
+        0
+    }
+
+    override func draw(_ dirtyRect: NSRect) {}
+    override func drawKnob() {}
+    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {}
+}
+
+final class ScrollerlessScrollView: NSScrollView {
+    private var suppressMomentumUntil: Date = .distantPast
+
+    func suppressCurrentMomentumTail() {
+        // Absorb any lingering trackpad momentum events from a viewer pull-down dismiss gesture
+        suppressMomentumUntil = Date().addingTimeInterval(1.2)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if Date() < suppressMomentumUntil {
+            // A brand-new intentional user finger touch ends suppression immediately
+            if event.phase == .began || event.phase == .mayBegin {
+                suppressMomentumUntil = .distantPast
+                super.scrollWheel(with: event)
+                return
+            }
+            // Swallow momentum tail and residual events from the dismissed viewer gesture
+            if event.momentumPhase != [] || event.phase == .ended || event.phase == .cancelled || event.phase == [] {
+                if event.momentumPhase == .ended || event.momentumPhase == .cancelled {
+                    suppressMomentumUntil = .distantPast
+                }
+                return
+            }
+        }
+        super.scrollWheel(with: event)
+    }
+
+    override var hasVerticalScroller: Bool {
+        get { false }
+        set { super.hasVerticalScroller = false }
+    }
+
+    override var hasHorizontalScroller: Bool {
+        get { false }
+        set { super.hasHorizontalScroller = false }
+    }
+
+    override func tile() {
+        super.tile()
+        verticalScroller?.isHidden = true
+        verticalScroller?.alphaValue = 0
+        verticalScroller?.frame = .zero
+        horizontalScroller?.isHidden = true
+        horizontalScroller?.alphaValue = 0
+        horizontalScroller?.frame = .zero
+    }
+}
+
+// MARK: - Flipped Host View (1:1 Coordinate Parity with SwiftUI Overlay)
+
+final class PhotoGridHostView: NSView {
+    var onLayout: (() -> Void)?
+    override var isFlipped: Bool { true }
+
+    override func layout() {
+        super.layout()
+        onLayout?()
+    }
+}
+
+// MARK: - Month Section Header (Clean Transparent Inline Text That Scrolls Away Naturally)
+
+final class PhotoGridHeaderView: NSView, NSCollectionViewElement {
+    static let identifier = NSUserInterfaceItemIdentifier("PhotoGridHeaderView")
+
+    private let inlineTitleLabel = NSTextField(labelWithString: "")
+
+    override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+
+        inlineTitleLabel.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        inlineTitleLabel.textColor = .labelColor
+        inlineTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(inlineTitleLabel)
+
+        NSLayoutConstraint.activate([
+            inlineTitleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            inlineTitleLabel.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    func configure(title: String, count: Int) {
+        inlineTitleLabel.stringValue = title
+    }
+}
+
+// MARK: - Custom Image Layer Tile View (Unobstructed, Crisp, Fast)
+
+final class PhotoTileView: NSView {
+    let visualContainerView = NSView()
+    let contentClipView = NSView()
+    let mediaLayer = CALayer()
+    let selectionBorderLayer = CALayer()
+    let durationPillView = NSView()
+    let durationBadge = NSTextField(labelWithString: "")
+    let stackButton = NSButton()
+    let favoriteBadge = NSImageView()
+    let livePhotoBadge = NSImageView()
+    let videoPreviewContainer = NSView()
+
+    var onStackTapped: (() -> Void)?
+    var onHoverChanged: ((Bool) -> Void)?
+    var suppressHoverUntilExit: Bool = false
+    private var trackingArea: NSTrackingArea?
+    private(set) var isTileSelected: Bool = false
+    private(set) var isSingleSelectZoom: Bool = false
+
+    override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.zPosition = 0
+        // Outer layer is owned by NSCollectionView (transform stays identity forever)
+        // and does NOT clip so expanded visualContainerView + black shadow overflow cleanly.
+        layer?.masksToBounds = false
+
+        visualContainerView.wantsLayer = true
+        visualContainerView.layer?.masksToBounds = false
+        visualContainerView.layer?.shadowColor = NSColor.black.cgColor
+        visualContainerView.layer?.shadowOpacity = 0
+        visualContainerView.layer?.shadowRadius = 0
+        visualContainerView.layer?.shadowOffset = CGSize(width: 0, height: -5)
+        addSubview(visualContainerView)
+
+        contentClipView.wantsLayer = true
+        contentClipView.autoresizingMask = [.width, .height]
+        contentClipView.layer?.masksToBounds = true
+        contentClipView.layer?.cornerRadius = 0
+        contentClipView.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
+        visualContainerView.addSubview(contentClipView)
+
+        mediaLayer.contentsGravity = .resizeAspectFill
+        mediaLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        mediaLayer.masksToBounds = true
+        mediaLayer.zPosition = -1
+        contentClipView.layer?.addSublayer(mediaLayer)
+
+        videoPreviewContainer.wantsLayer = true
+        videoPreviewContainer.autoresizingMask = [.width, .height]
+        videoPreviewContainer.isHidden = true
+        contentClipView.addSubview(videoPreviewContainer)
+
+        // Thin crisp blue outline overlay shown on selected media items.
+        selectionBorderLayer.backgroundColor = NSColor.clear.cgColor
+        selectionBorderLayer.borderColor = NSColor.systemBlue.cgColor
+        selectionBorderLayer.borderWidth = 2.0
+        selectionBorderLayer.cornerRadius = 8
+        selectionBorderLayer.opacity = 0
+        selectionBorderLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        selectionBorderLayer.zPosition = 25
+        contentClipView.layer?.addSublayer(selectionBorderLayer)
+
+        // Video duration ONLY in bottom-right corner — tightly fitted pill with uniform small margin around centered text.
+        durationPillView.wantsLayer = true
+        durationPillView.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.62).cgColor
+        durationPillView.layer?.cornerRadius = 5
+        durationPillView.layer?.zPosition = 20
+        durationPillView.isHidden = true
+        contentClipView.addSubview(durationPillView)
+
+        durationBadge.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        durationBadge.textColor = .white
+        durationBadge.alignment = .center
+        durationBadge.drawsBackground = false
+        durationBadge.isBezeled = false
+        durationBadge.usesSingleLineMode = true
+        durationBadge.lineBreakMode = .byClipping
+        durationPillView.addSubview(durationBadge)
+
+        favoriteBadge.image = NSImage(systemSymbolName: "heart.fill", accessibilityDescription: "Favorite")
+        favoriteBadge.contentTintColor = .white
+        favoriteBadge.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        favoriteBadge.wantsLayer = true
+        favoriteBadge.layer?.zPosition = 20
+        favoriteBadge.shadow = {
+            let s = NSShadow()
+            s.shadowBlurRadius = 3
+            s.shadowColor = NSColor.black.withAlphaComponent(0.65)
+            return s
+        }()
+        favoriteBadge.isHidden = true
+        contentClipView.addSubview(favoriteBadge)
+
+        livePhotoBadge.image = NSImage(systemSymbolName: "livephoto", accessibilityDescription: "Live Photo")
+        livePhotoBadge.contentTintColor = .white
+        livePhotoBadge.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        livePhotoBadge.wantsLayer = true
+        livePhotoBadge.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.45).cgColor
+        livePhotoBadge.layer?.cornerRadius = 8
+        livePhotoBadge.layer?.zPosition = 20
+        livePhotoBadge.isHidden = true
+        contentClipView.addSubview(livePhotoBadge)
+
+        stackButton.bezelStyle = .inline
+        stackButton.isBordered = false
+        stackButton.wantsLayer = true
+        stackButton.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.58).cgColor
+        stackButton.layer?.cornerRadius = 5
+        stackButton.layer?.zPosition = 20
+        stackButton.contentTintColor = .white
+        stackButton.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        stackButton.imagePosition = .imageLeading
+        stackButton.image = NSImage(systemSymbolName: "square.stack.fill", accessibilityDescription: "Stack")
+        stackButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+        stackButton.target = self
+        stackButton.action = #selector(handleStackClick)
+        stackButton.isHidden = true
+        contentClipView.addSubview(stackButton)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func handleStackClick() {
+        onStackTapped?()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard !suppressHoverUntilExit else { return }
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        suppressHoverUntilExit = false
+        onHoverChanged?(false)
+    }
+
+    func markCursorMustExitIfInside() {
+        guard let window else {
+            suppressHoverUntilExit = false
+            return
+        }
+        let localPoint = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        suppressHoverUntilExit = bounds.contains(localPoint)
+    }
+
+    private func targetVisualFrame(for tileBounds: NSRect) -> NSRect {
+        guard isTileSelected && isSingleSelectZoom, tileBounds.width > 0, tileBounds.height > 0 else {
+            return tileBounds
+        }
+        let scale: CGFloat = 1.09
+        let extraHalfW = tileBounds.width * (scale - 1.0) / 2.0
+        let extraHalfH = tileBounds.height * (scale - 1.0) / 2.0
+        var edgeShiftX: CGFloat = 0
+        if let superBounds = superview?.bounds, superBounds.width > 0 {
+            if frame.minX - extraHalfW < 4 {
+                edgeShiftX = 4 - (frame.minX - extraHalfW)
+            } else if frame.maxX + extraHalfW > superBounds.width - 4 {
+                edgeShiftX = (superBounds.width - 4) - (frame.maxX + extraHalfW)
+            }
+        }
+        return NSRect(
+            x: -extraHalfW + edgeShiftX,
+            y: -extraHalfH,
+            width: tileBounds.width * scale,
+            height: tileBounds.height * scale
+        )
+    }
+
+    private func layoutClipContents(targetSize: NSSize? = nil, animated: Bool = false) {
+        let size = targetSize ?? contentClipView.bounds.size
+        let clipBounds = NSRect(origin: .zero, size: size)
+
+        if !animated {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            mediaLayer.frame = clipBounds
+            selectionBorderLayer.frame = clipBounds
+            CATransaction.commit()
+            videoPreviewContainer.frame = clipBounds
+        }
+
+        // Note: `contentClipView` is unflipped (y = 0 is bottom), keeping CGImage media right-side up.
+        let badgeBottomY: CGFloat = 6
+        if !durationPillView.isHidden {
+            durationBadge.sizeToFit()
+            let textSize = durationBadge.fittingSize
+            let padX: CGFloat = 3
+            let padY: CGFloat = 2
+            let pillW = ceil(textSize.width) + padX * 2
+            let pillH = ceil(textSize.height) + padY * 2
+            let pillFrame = NSRect(x: clipBounds.width - pillW - 6, y: badgeBottomY, width: pillW, height: pillH)
+            if animated {
+                durationPillView.animator().frame = pillFrame
+            } else {
+                durationPillView.frame = pillFrame
+            }
+            durationBadge.frame = NSRect(
+                x: ((pillW - textSize.width) / 2.0).rounded(),
+                y: ((pillH - textSize.height) / 2.0).rounded(),
+                width: textSize.width,
+                height: textSize.height
+            )
+        }
+        if !favoriteBadge.isHidden {
+            let favFrame = NSRect(x: 6, y: badgeBottomY, width: 16, height: 16)
+            if animated { favoriteBadge.animator().frame = favFrame } else { favoriteBadge.frame = favFrame }
+        }
+        if !livePhotoBadge.isHidden {
+            let liveFrame = NSRect(x: 6, y: clipBounds.height - 24, width: 18, height: 18)
+            if animated { livePhotoBadge.animator().frame = liveFrame } else { livePhotoBadge.frame = liveFrame }
+        }
+        if !stackButton.isHidden {
+            let size = stackButton.fittingSize
+            let w = size.width + 10
+            let h: CGFloat = 18
+            let stackFrame = NSRect(x: clipBounds.width - w - 6, y: clipBounds.height - h - 6, width: w, height: h)
+            if animated { stackButton.animator().frame = stackFrame } else { stackButton.frame = stackFrame }
+        }
+    }
+
+    func prepareSelectionFlags(selected: Bool, singleSelectZoom: Bool) {
+        isTileSelected = selected
+        isSingleSelectZoom = singleSelectZoom
+    }
+
+    override func layout() {
+        super.layout()
+        let targetFrame = targetVisualFrame(for: bounds)
+        if NSAnimationContext.current.allowsImplicitAnimation && NSAnimationContext.current.duration > 0 {
+            visualContainerView.animator().frame = targetFrame
+            contentClipView.animator().frame = NSRect(origin: .zero, size: targetFrame.size)
+            layoutClipContents(targetSize: targetFrame.size, animated: true)
+        } else {
+            visualContainerView.frame = targetFrame
+            contentClipView.frame = visualContainerView.bounds
+            layoutClipContents(targetSize: targetFrame.size, animated: false)
+        }
+    }
+
+    /// Updates selection visual state (thin blue outline, black drop shadow, rounded corners) and
+    /// smoothly expands/contracts `visualContainerView` in-place without ever mutating `self.layer.transform`,
+    /// eliminating AppKit `NSCollectionView` layout animation conflicts when transitioning between multi-select and single-select.
+    func setSelectedAppearance(_ selected: Bool, singleSelectZoom: Bool = false, dimmed: Bool = false, animated: Bool = true) {
+        let stateUnchanged = (isTileSelected == selected && isSingleSelectZoom == singleSelectZoom)
+        isTileSelected = selected
+        isSingleSelectZoom = singleSelectZoom
+
+        let targetFrame = targetVisualFrame(for: bounds)
+        if stateUnchanged && visualContainerView.frame.equalTo(targetFrame) {
+            return
+        }
+
+        let applyLayerStyles = {
+            self.layer?.zPosition = selected ? 5 : 0
+            self.contentClipView.layer?.opacity = 1.0
+            self.selectionBorderLayer.opacity = selected ? 1.0 : 0.0
+            if selected {
+                self.visualContainerView.layer?.shadowColor = NSColor.black.cgColor
+                self.visualContainerView.layer?.shadowOpacity = 0.42
+                self.visualContainerView.layer?.shadowRadius = 11
+                self.visualContainerView.layer?.shadowOffset = CGSize(width: 0, height: -5)
+                self.contentClipView.layer?.cornerRadius = 8
+            } else {
+                self.visualContainerView.layer?.shadowOpacity = 0
+                self.visualContainerView.layer?.shadowRadius = 0
+                self.contentClipView.layer?.cornerRadius = 0
+            }
+        }
+
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                ctx.allowsImplicitAnimation = true
+                self.visualContainerView.animator().frame = targetFrame
+                self.contentClipView.animator().frame = NSRect(origin: .zero, size: targetFrame.size)
+                applyLayerStyles()
+                self.layoutClipContents(targetSize: targetFrame.size, animated: true)
+            }
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            visualContainerView.frame = targetFrame
+            contentClipView.frame = visualContainerView.bounds
+            applyLayerStyles()
+            layoutClipContents(targetSize: targetFrame.size, animated: false)
+            CATransaction.commit()
+        }
+    }
+
+    /// Synchronizes selection flags and animated frame inside an enclosing `NSAnimationContext`
+    /// (used during multi-select <-> single-select layout reflows so tile frame and zoom animate atomically).
+    func applySelectionInsideActiveAnimation(selected: Bool, singleSelectZoom: Bool) {
+        isTileSelected = selected
+        isSingleSelectZoom = singleSelectZoom
+
+        let targetFrame = targetVisualFrame(for: bounds)
+        visualContainerView.animator().frame = targetFrame
+        contentClipView.animator().frame = NSRect(origin: .zero, size: targetFrame.size)
+
+        layer?.zPosition = selected ? 5 : 0
+        contentClipView.layer?.opacity = 1.0
+        selectionBorderLayer.opacity = selected ? 1.0 : 0.0
+        if selected {
+            visualContainerView.layer?.shadowColor = NSColor.black.cgColor
+            visualContainerView.layer?.shadowOpacity = 0.42
+            visualContainerView.layer?.shadowRadius = 11
+            visualContainerView.layer?.shadowOffset = CGSize(width: 0, height: -5)
+            contentClipView.layer?.cornerRadius = 8
+        } else {
+            visualContainerView.layer?.shadowOpacity = 0
+            visualContainerView.layer?.shadowRadius = 0
+            contentClipView.layer?.cornerRadius = 0
+        }
+        layoutClipContents(targetSize: targetFrame.size, animated: true)
+    }
+}
+
+// MARK: - Collection View Item (Strict Cell Recycling & Immediate Task Cancellation)
+
+final class PhotoGridItem: NSCollectionViewItem {
+    static let identifier = NSUserInterfaceItemIdentifier("PhotoGridItem")
+
+    private let tileView = PhotoTileView()
+    private var loadTask: Task<Void, Never>?
+    private var liveHoverTask: Task<Void, Never>?
+    private var livePlayer: AVPlayer?
+    private var livePlayerLayer: AVPlayerLayer?
+    private var representedAssetId: String?
+    private var representedAsset: AssetRecord?
+    private weak var apiClient: ImmichAPIClient?
+
+    var onStackToggle: ((String) -> Void)?
+    var isSingleSelectMode: Bool = true
+    var isDimmedInMonth: Bool = false
+    private(set) var assetId: String?
+    private(set) var monthKey: String?
+
+    override func loadView() {
+        self.view = tileView
+    }
+
+    override var isSelected: Bool {
+        didSet {
+            guard oldValue != isSelected else { return }
+            tileView.setSelectedAppearance(isSelected, singleSelectZoom: isSingleSelectMode, dimmed: false, animated: true)
+        }
+    }
+
+    func updateSelectionVisuals(isSingleSelect: Bool, selectedOverride: Bool? = nil, animated: Bool) {
+        isSingleSelectMode = isSingleSelect
+        let effectiveSelected = selectedOverride ?? isSelected
+        tileView.setSelectedAppearance(effectiveSelected, singleSelectZoom: isSingleSelect, dimmed: false, animated: animated)
+    }
+
+    func prepareSelectionFlags(isSingleSelect: Bool, selectedOverride: Bool? = nil) {
+        isSingleSelectMode = isSingleSelect
+        let effectiveSelected = selectedOverride ?? isSelected
+        tileView.prepareSelectionFlags(selected: effectiveSelected, singleSelectZoom: isSingleSelect)
+    }
+
+    func applySelectionInsideActiveAnimation(isSingleSelect: Bool, selectedOverride: Bool? = nil) {
+        isSingleSelectMode = isSingleSelect
+        let effectiveSelected = selectedOverride ?? isSelected
+        tileView.applySelectionInsideActiveAnimation(selected: effectiveSelected, singleSelectZoom: isSingleSelect)
+    }
+
+    func setHeroHidden(_ hidden: Bool) {
+        if hidden {
+            stopLivePhotoPlayback()
+            tileView.suppressHoverUntilExit = true
+            tileView.alphaValue = 0
+        } else {
+            stopLivePhotoPlayback()
+            tileView.alphaValue = 1
+            // Require cursor to leave and re-enter before hover Live Photo plays again
+            tileView.markCursorMustExitIfInside()
+        }
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        cancelPendingWork()
+        representedAssetId = nil
+        assetId = nil
+        monthKey = nil
+        isDimmedInMonth = false
+        representedAsset = nil
+        tileView.suppressHoverUntilExit = false
+        tileView.alphaValue = 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        tileView.mediaLayer.contents = nil
+        CATransaction.commit()
+        tileView.durationPillView.isHidden = true
+        tileView.favoriteBadge.isHidden = true
+        tileView.livePhotoBadge.isHidden = true
+        tileView.stackButton.isHidden = true
+        tileView.setSelectedAppearance(false, singleSelectZoom: false, dimmed: false, animated: false)
+    }
+
+    func cancelPendingWork() {
+        loadTask?.cancel()
+        loadTask = nil
+        stopLivePhotoPlayback()
+    }
+
+    func configure(
+        asset: AssetRecord,
+        stackCount: Int,
+        isStackExpanded: Bool,
+        imageCache: ImageCacheManager,
+        apiClient: ImmichAPIClient,
+        targetPixelSize: Int
+    ) {
+        cancelPendingWork()
+        self.representedAssetId = asset.id
+        self.assetId = asset.id
+        self.monthKey = asset.monthKey
+        self.representedAsset = asset
+        self.apiClient = apiClient
+
+        // Video duration ONLY in bottom-right corner
+        if asset.isVideo {
+            let formatted = MediaFormatting.formatDuration(asset.duration) ?? "0:00"
+            tileView.durationBadge.stringValue = formatted
+            tileView.durationPillView.isHidden = false
+        } else {
+            tileView.durationPillView.isHidden = true
+        }
+
+        tileView.favoriteBadge.isHidden = !asset.isFavorite
+        tileView.livePhotoBadge.isHidden = (asset.livePhotoVideoId == nil)
+
+        if let stackId = asset.stackId, stackCount > 1 {
+            tileView.stackButton.title = isStackExpanded ? "−" : "\(stackCount)"
+            tileView.stackButton.isHidden = false
+            tileView.onStackTapped = { [weak self] in
+                self?.onStackToggle?(stackId)
+            }
+        } else {
+            tileView.stackButton.isHidden = true
+            tileView.onStackTapped = nil
+        }
+
+        tileView.onHoverChanged = { [weak self] hovering in
+            guard let self, self.representedAsset?.livePhotoVideoId != nil else { return }
+            if hovering {
+                self.scheduleLivePhotoPlayback()
+            } else {
+                self.stopLivePhotoPlayback()
+            }
+        }
+
+        tileView.setSelectedAppearance(isSelected, singleSelectZoom: isSingleSelectMode, dimmed: isDimmedInMonth, animated: false)
+        tileView.needsLayout = true
+
+        // Instant Tier-1 memory hit
+        if let hit = imageCache.cachedMemoryImage(
+            assetId: asset.id,
+            variant: .thumbnail,
+            thumbhash: asset.thumbhash,
+            maxPixelSize: targetPixelSize
+        ) {
+            setLayerImage(hit)
+            return
+        }
+
+        // Instant ThumbHash placeholder while thumbnail loads off main thread
+        if let placeholder = ThumbHashDecoder.image(from: asset.thumbhash) {
+            setLayerImage(placeholder)
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            tileView.mediaLayer.contents = nil
+            CATransaction.commit()
+        }
+
+        let assetId = asset.id
+        let thumbhash = asset.thumbhash
+        loadTask = Task { @MainActor [weak self] in
+            do {
+                let image = try await imageCache.loadImage(
+                    assetId: assetId,
+                    variant: .thumbnail,
+                    thumbhash: thumbhash,
+                    maxPixelSize: targetPixelSize
+                )
+                guard !Task.isCancelled, let self, self.representedAssetId == assetId else { return }
+                self.setLayerImage(image)
+            } catch {
+                // Keep placeholder on cancellation or transient failure
+            }
+        }
+    }
+
+    private func setLayerImage(_ image: NSImage) {
+        let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        tileView.mediaLayer.contents = cg ?? image
+        CATransaction.commit()
+    }
+
+    private func scheduleLivePhotoPlayback() {
+        liveHoverTask?.cancel()
+        guard let liveId = representedAsset?.livePhotoVideoId, let api = apiClient else { return }
+        liveHoverTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self, self.representedAsset?.livePhotoVideoId == liveId else { return }
+            let headers = await api.authHeaders()
+            guard let url = try? await api.originalAssetURL(assetId: liveId), !Task.isCancelled else { return }
+            let urlAsset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+            let playerItem = AVPlayerItem(asset: urlAsset)
+            let player = AVPlayer(playerItem: playerItem)
+            player.isMuted = true
+            let layer = AVPlayerLayer(player: player)
+            layer.videoGravity = .resizeAspectFill
+            layer.frame = self.tileView.videoPreviewContainer.bounds
+            self.tileView.videoPreviewContainer.layer?.sublayers?.forEach { $0.removeFromSuperlayer() }
+            self.tileView.videoPreviewContainer.layer?.addSublayer(layer)
+            self.tileView.videoPreviewContainer.isHidden = false
+            self.livePlayer = player
+            self.livePlayerLayer = layer
+            player.play()
+        }
+    }
+
+    private func stopLivePhotoPlayback() {
+        liveHoverTask?.cancel()
+        liveHoverTask = nil
+        livePlayer?.pause()
+        livePlayer = nil
+        livePlayerLayer?.removeFromSuperlayer()
+        livePlayerLayer = nil
+        tileView.videoPreviewContainer.isHidden = true
+    }
+}
+
+// MARK: - Interactive Collection View Subclass (Keyboard + Double Click + Space)
+
+final class ImmichCollectionView: NSCollectionView {
+    var onOpenSelection: (() -> Void)?
+    var onToggleFavorite: (() -> Void)?
+    var onDeleteSelection: (() -> Void)?
+    var onCopySelection: (() -> Void)?
+    var onEscapePressed: (() -> Void)?
+    var onDoubleClickItem: ((IndexPath) -> Void)?
+    var onToggleDeselectItem: ((IndexPath) -> Void)?
+    var contextMenuProvider: (([IndexPath]) -> NSMenu?)?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if event.clickCount == 2, let indexPath = indexPathForItem(at: point) {
+            onDoubleClickItem?(indexPath)
+            return
+        }
+
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let clickedIndexPath = indexPathForItem(at: point)
+        let wasAlreadySolelySelected = (
+            event.clickCount == 1 &&
+            !flags.contains(.command) &&
+            !flags.contains(.shift) &&
+            clickedIndexPath != nil &&
+            selectionIndexPaths.contains(clickedIndexPath!) &&
+            selectionIndexPaths.count == 1
+        )
+        let startLocation = event.locationInWindow
+
+        super.mouseDown(with: event)
+        window?.makeFirstResponder(self)
+
+        // If user simply clicked an already-selected item without dragging, toggle-deselect it
+        if wasAlreadySolelySelected, let ip = clickedIndexPath {
+            let endLocation = window?.mouseLocationOutsideOfEventStream ?? startLocation
+            let dist = hypot(endLocation.x - startLocation.x, endLocation.y - startLocation.y)
+            if dist < 4.0 && selectionIndexPaths.contains(ip) {
+                deselectItems(at: [ip])
+                onToggleDeselectItem?(ip)
+            }
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let point = convert(event.locationInWindow, from: nil)
+        if let indexPath = indexPathForItem(at: point) {
+            if !selectionIndexPaths.contains(indexPath) {
+                deselectAll(nil)
+                selectItems(at: [indexPath], scrollPosition: [])
+            }
+            return contextMenuProvider?(Array(selectionIndexPaths))
+        }
+        return nil
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+        switch event.keyCode {
+        case 49: // Space
+            onOpenSelection?()
+        case 53: // Esc
+            onEscapePressed?()
+        case 51, 117: // Delete / Forward Delete
+            onDeleteSelection?()
+        default:
+            if flags.contains(.command) && chars == "c" {
+                onCopySelection?()
+            } else if !flags.contains(.command) && chars == "f" {
+                onToggleFavorite?()
+            } else {
+                super.keyDown(with: event)
+            }
+        }
+    }
+
+    @objc func copy(_ sender: Any?) {
+        onCopySelection?()
+    }
+}
+
+// MARK: - SwiftUI NSViewRepresentable Wrapper
+
+struct PhotoGridCollectionView: NSViewRepresentable {
+    let assets: [AssetRecord]
+    let groupByMonth: Bool
+    let targetRowHeight: CGFloat
+    var matchAspect: Bool = true
+    var targetColumns: Int? = nil
+    let stackCounts: [String: Int]
+    let expandedStackIds: Set<String>
+    let imageCache: ImageCacheManager
+    let apiClient: ImmichAPIClient
+    let bridge: GridGeometryBridge
+    @Binding var selectedAssetIds: Set<String>
+    let isTrashMode: Bool
+    let onOpenAsset: (AssetRecord, CGRect?) -> Void
+    let onToggleStack: (String) -> Void
+    let onToggleFavorite: ([String]) -> Void
+    let onDeleteOrTrash: ([String]) -> Void
+    let onRestore: ([String]) -> Void
+    let onCopyAssets: ([AssetRecord]) -> Void
+    let onShareAssets: ([AssetRecord], NSView?) -> Void
+    let onDownloadOriginal: (AssetRecord) -> Void
+    let onAddToAlbum: ([String]) -> Void
+    let onTagAssets: ([String]) -> Void
+    let onScrollChanged: (CGFloat, CGFloat, CGFloat, Bool) -> Void
+    let onLayoutUpdated: (JustifiedGridLayoutResult) -> Void
+    var dragExportProvider: (@MainActor (AssetRecord) -> NSFilePromiseProvider?)?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> PhotoGridHostView {
+        let hostView = PhotoGridHostView(frame: .zero)
+        let scrollView = ScrollerlessScrollView(frame: .zero)
+        scrollView.verticalScroller = HiddenScroller()
+        scrollView.horizontalScroller = HiddenScroller()
+        scrollView.scrollerStyle = .legacy
+        scrollView.hasVerticalScroller = false // Replaced exclusively by DateScrollbarOverlay
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = false
+        scrollView.drawsBackground = false
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        let layout = JustifiedCollectionViewLayout()
+        let collectionView = ImmichCollectionView(frame: .zero)
+        collectionView.collectionViewLayout = layout
+        collectionView.isSelectable = true
+        collectionView.allowsMultipleSelection = true
+        collectionView.allowsEmptySelection = true
+        collectionView.backgroundColors = [.clear]
+        collectionView.dataSource = context.coordinator
+        collectionView.delegate = context.coordinator
+        collectionView.register(PhotoGridItem.self, forItemWithIdentifier: PhotoGridItem.identifier)
+        collectionView.register(
+            PhotoGridHeaderView.self,
+            forSupplementaryViewOfKind: NSCollectionView.elementKindSectionHeader,
+            withIdentifier: PhotoGridHeaderView.identifier
+        )
+        collectionView.setDraggingSourceOperationMask(.copy, forLocal: false)
+
+        let coord = context.coordinator
+        collectionView.onDoubleClickItem = { [weak coord] indexPath in
+            coord?.openAsset(at: indexPath)
+        }
+        collectionView.onToggleDeselectItem = { [weak coord] _ in
+            if let cv = coord?.collectionView {
+                coord?.syncSelectionAfterToggle(cv)
+            }
+        }
+        collectionView.onOpenSelection = { [weak coord] in
+            coord?.openFirstSelected()
+        }
+        collectionView.onToggleFavorite = { [weak coord] in
+            coord?.triggerFavoriteSelected()
+        }
+        collectionView.onDeleteSelection = { [weak coord] in
+            coord?.triggerDeleteSelected()
+        }
+        collectionView.onCopySelection = { [weak coord] in
+            coord?.triggerCopySelected()
+        }
+        collectionView.onEscapePressed = { [weak coord] in
+            coord?.clearSelection()
+        }
+        collectionView.contextMenuProvider = { [weak coord] indexPaths in
+            coord?.buildContextMenu(for: indexPaths)
+        }
+
+        scrollView.documentView = collectionView
+        scrollView.hasVerticalScroller = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.verticalScroller?.isHidden = true
+        scrollView.horizontalScroller?.isHidden = true
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        hostView.addSubview(scrollView)
+
+        NSLayoutConstraint.activate([
+            scrollView.leadingAnchor.constraint(equalTo: hostView.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: hostView.trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: hostView.topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: hostView.bottomAnchor)
+        ])
+
+        coord.hostView = hostView
+        coord.scrollView = scrollView
+        coord.collectionView = collectionView
+        coord.layout = layout
+        hostView.onLayout = { [weak coord] in
+            coord?.handleWidthResizeSmoothly()
+        }
+        coord.observeScrollAndResize()
+        coord.bindBridge(bridge)
+
+        return hostView
+    }
+
+    func updateNSView(_ nsView: PhotoGridHostView, context: Context) {
+        let coord = context.coordinator
+        coord.parent = self
+        coord.bindBridge(bridge)
+        coord.syncDataIfNeeded()
+        coord.syncSelectionFromSwiftUI()
+    }
+
+    // MARK: - Coordinator
+
+    @MainActor
+    final class Coordinator: NSObject, NSCollectionViewDataSource, NSCollectionViewDelegate {
+        var parent: PhotoGridCollectionView
+        weak var hostView: PhotoGridHostView?
+        weak var scrollView: ScrollerlessScrollView?
+        weak var collectionView: ImmichCollectionView?
+        weak var layout: JustifiedCollectionViewLayout?
+
+        private var currentLayout: JustifiedGridLayoutResult = .empty
+        private var lastAssetsSignature: Int = 0
+        private var lastWidth: CGFloat = 0
+        private var lastRowHeight: CGFloat = 0
+        private var lastGroupByMonth: Bool = true
+        private var lastMatchAspect: Bool = true
+        private var lastTargetColumns: Int? = nil
+        private var lastStackSignature: Int = 0
+        private var lastSelectedIds: Set<String> = []
+        private var hiddenHeroAssetId: String?
+        private var isUpdatingSelection = false
+        private var scrollIdleTask: Task<Void, Never>?
+        private var resizeMetricsTask: Task<Void, Never>?
+        nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+
+        init(parent: PhotoGridCollectionView) {
+            self.parent = parent
+        }
+
+        deinit {
+            let nc = NotificationCenter.default
+            for obs in observers {
+                nc.removeObserver(obs)
+            }
+        }
+
+        func observeScrollAndResize() {
+            guard let scrollView else { return }
+            let nc = NotificationCenter.default
+            let boundsObs = nc.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: scrollView.contentView,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.handleScrollChange()
+                }
+            }
+            let frameObs = nc.addObserver(
+                forName: NSView.frameDidChangeNotification,
+                object: scrollView,
+                queue: .main
+            ) { [weak self] _ in
+                self?.handleWidthResizeSmoothly()
+            }
+            scrollView.postsFrameChangedNotifications = true
+            observers = [boundsObs, frameObs]
+        }
+
+        func bindBridge(_ bridge: GridGeometryBridge) {
+            bridge.hostView = hostView
+            bridge.rectProvider = { [weak self] assetId, includeSelectionZoom in
+                self?.rectInHostView(for: assetId, includeSelectionZoom: includeSelectionZoom)
+            }
+            bridge.scrollProvider = { [weak self] assetId in
+                self?.scrollAssetIntoViewIfNeeded(assetId)
+            }
+            bridge.jumpToYProvider = { [weak self] y in
+                self?.jumpToScrollY(y)
+            }
+            bridge.selectAllProvider = { [weak self] in
+                self?.collectionView?.selectAll(nil)
+            }
+            bridge.hiddenAssetProvider = { [weak self] assetId in
+                self?.setHiddenHeroAsset(assetId)
+            }
+            bridge.suppressMomentumProvider = { [weak self] in
+                self?.scrollView?.suppressCurrentMomentumTail()
+            }
+        }
+
+        private func setHiddenHeroAsset(_ assetId: String?) {
+            hiddenHeroAssetId = assetId
+            guard let collectionView else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for item in collectionView.visibleItems() {
+                if let photoItem = item as? PhotoGridItem {
+                    photoItem.setHeroHidden(assetId != nil && photoItem.assetId == assetId)
+                }
+            }
+            CATransaction.commit()
+        }
+
+        /// Lightweight resize path (e.g., while sidebar expands/collapses):
+        /// Never calls `reloadData()` and debounces SwiftUI state callbacks so split-view animation stays 120fps jitter-free.
+        func handleWidthResizeSmoothly() {
+            guard let scrollView, let collectionView, let layout else { return }
+            let width = scrollView.contentSize.width
+            guard width > 40 else { return }
+            if abs(width - lastWidth) <= 0.5 { return }
+
+            // If we haven't done an initial data load yet, run full sync once
+            if lastAssetsSignature == 0 && !parent.assets.isEmpty {
+                syncDataIfNeeded()
+                return
+            }
+
+            lastWidth = width
+            let result = JustifiedPhotoLayoutEngine.computeLayout(
+                assets: parent.assets,
+                containerWidth: width,
+                targetRowHeight: parent.targetRowHeight,
+                groupByMonth: parent.groupByMonth,
+                matchAspect: parent.matchAspect,
+                targetColumns: parent.targetColumns,
+                selectedIds: parent.selectedAssetIds
+            )
+            currentLayout = result
+            layout.selectedIds = parent.selectedAssetIds
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layout.layoutResult = result
+            collectionView.setFrameSize(layout.collectionViewContentSize)
+            CATransaction.commit()
+
+            // Debounce SwiftUI overlay metric sync so SwiftUI does not re-render mid-sidebar-animation
+            resizeMetricsTask?.cancel()
+            resizeMetricsTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled, let self else { return }
+                self.parent.onLayoutUpdated(self.currentLayout)
+                self.reportScrollMetrics(isScrolling: false)
+            }
+        }
+
+        func syncDataIfNeeded() {
+            let width = scrollView?.contentSize.width ?? hostView?.bounds.width ?? 0
+            guard width > 40 else { return }
+
+            // Fast O(1) signature check (avoids hashing thousands of assets on every SwiftUI updateNSView tick)
+            var hasher = Hasher()
+            hasher.combine(parent.assets.count)
+            if let first = parent.assets.first {
+                hasher.combine(first.id)
+                hasher.combine(first.type)
+                hasher.combine(first.duration)
+                hasher.combine(first.isFavorite)
+                hasher.combine(first.thumbhash)
+            }
+            if let last = parent.assets.last {
+                hasher.combine(last.id)
+                hasher.combine(last.type)
+                hasher.combine(last.duration)
+                hasher.combine(last.isFavorite)
+            }
+            let step = max(1, parent.assets.count / 32)
+            var idx = 0
+            while idx < parent.assets.count {
+                let a = parent.assets[idx]
+                hasher.combine(a.id)
+                hasher.combine(a.type)
+                hasher.combine(a.duration)
+                hasher.combine(a.isFavorite)
+                hasher.combine(a.thumbhash)
+                hasher.combine(a.width)
+                hasher.combine(a.height)
+                idx += step
+            }
+            let assetsSig = hasher.finalize()
+
+            var stackHasher = Hasher()
+            stackHasher.combine(parent.expandedStackIds.count)
+            for id in parent.expandedStackIds.sorted() { stackHasher.combine(id) }
+            let stackSig = stackHasher.finalize()
+
+            let dataChanged = assetsSig != lastAssetsSignature
+                || parent.groupByMonth != lastGroupByMonth
+                || stackSig != lastStackSignature
+            let layoutChanged = abs(width - lastWidth) > 1.5
+                || abs(parent.targetRowHeight - lastRowHeight) > 0.5
+                || parent.matchAspect != lastMatchAspect
+                || parent.targetColumns != lastTargetColumns
+            let selectionChanged = parent.selectedAssetIds != lastSelectedIds
+
+            if dataChanged {
+                recomputeLayout(
+                    width: width,
+                    assetsSig: assetsSig,
+                    stackSig: stackSig,
+                    reloadCells: true,
+                    animated: false
+                )
+            } else if selectionChanged {
+                let wasMulti = lastSelectedIds.count > 1
+                let isMulti = parent.selectedAssetIds.count > 1
+                lastSelectedIds = parent.selectedAssetIds
+                // Only run layout reflow when entering/updating/exiting multi-select;
+                // coordinate frame reflow and single-select zoom atomically inside one animation pass.
+                if wasMulti || isMulti {
+                    recomputeLayout(
+                        width: width,
+                        assetsSig: assetsSig,
+                        stackSig: stackSig,
+                        reloadCells: false,
+                        animated: true,
+                        syncSelectionIsSingle: !isMulti
+                    )
+                } else {
+                    updateVisibleSelectionStyles(isSingleSelect: true, animated: true)
+                }
+            } else if layoutChanged {
+                let shouldAnimate = (parent.matchAspect != lastMatchAspect) || (parent.targetColumns != lastTargetColumns)
+                recomputeLayout(
+                    width: width,
+                    assetsSig: assetsSig,
+                    stackSig: stackSig,
+                    reloadCells: false,
+                    animated: shouldAnimate
+                )
+            }
+        }
+
+        private func recomputeLayout(
+            width: CGFloat,
+            assetsSig: Int,
+            stackSig: Int,
+            reloadCells: Bool,
+            animated: Bool,
+            syncSelectionIsSingle: Bool? = nil
+        ) {
+            guard let collectionView, let layout else { return }
+            lastAssetsSignature = assetsSig
+            lastStackSignature = stackSig
+            lastWidth = width
+            lastRowHeight = parent.targetRowHeight
+            lastGroupByMonth = parent.groupByMonth
+            lastMatchAspect = parent.matchAspect
+            lastTargetColumns = parent.targetColumns
+            lastSelectedIds = parent.selectedAssetIds
+
+            let result = JustifiedPhotoLayoutEngine.computeLayout(
+                assets: parent.assets,
+                containerWidth: width,
+                targetRowHeight: parent.targetRowHeight,
+                groupByMonth: parent.groupByMonth,
+                matchAspect: parent.matchAspect,
+                targetColumns: parent.targetColumns,
+                selectedIds: parent.selectedAssetIds
+            )
+            currentLayout = result
+            layout.selectedIds = parent.selectedAssetIds
+
+            if reloadCells {
+                layout.layoutResult = result
+                collectionView.setFrameSize(layout.collectionViewContentSize)
+                collectionView.reloadData()
+                collectionView.layoutSubtreeIfNeeded()
+                syncSelectionFromSwiftUI()
+            } else if animated {
+                // Pre-sync each visible item's single-select mode flag BEFORE layoutSubtreeIfNeeded()
+                // so PhotoTileView.layout() and NSAnimationContext animate the frame + 1.09x expansion
+                // in one single atomic pass (zero shrink -> expand -> shrink glitch).
+                if let isSingle = syncSelectionIsSingle {
+                    for item in collectionView.visibleItems() {
+                        if let photoItem = item as? PhotoGridItem {
+                            let isSel = photoItem.assetId.map { parent.selectedAssetIds.contains($0) } ?? photoItem.isSelected
+                            photoItem.prepareSelectionFlags(isSingleSelect: isSingle, selectedOverride: isSel)
+                        }
+                    }
+                }
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.22
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    ctx.allowsImplicitAnimation = true
+                    layout.layoutResult = result
+                    collectionView.setFrameSize(layout.collectionViewContentSize)
+                    collectionView.layoutSubtreeIfNeeded()
+                    if let isSingle = syncSelectionIsSingle {
+                        for item in collectionView.visibleItems() {
+                            if let photoItem = item as? PhotoGridItem {
+                                let isSel = photoItem.assetId.map { parent.selectedAssetIds.contains($0) } ?? photoItem.isSelected
+                                photoItem.applySelectionInsideActiveAnimation(isSingleSelect: isSingle, selectedOverride: isSel)
+                            }
+                        }
+                    }
+                }
+            } else {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layout.layoutResult = result
+                collectionView.setFrameSize(layout.collectionViewContentSize)
+                CATransaction.commit()
+            }
+
+            let captured = result
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.parent.onLayoutUpdated(captured)
+                self.reportScrollMetrics(isScrolling: false)
+            }
+        }
+
+        private func handleScrollChange() {
+            reportScrollMetrics(isScrolling: true)
+            scrollIdleTask?.cancel()
+            scrollIdleTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(700))
+                guard !Task.isCancelled else { return }
+                self?.reportScrollMetrics(isScrolling: false)
+            }
+        }
+
+        private func reportScrollMetrics(isScrolling: Bool) {
+            guard let scrollView else { return }
+            let y = scrollView.contentView.bounds.origin.y
+            let vp = scrollView.contentSize.height
+            parent.onScrollChanged(y, currentLayout.totalHeight, vp, isScrolling)
+        }
+
+        private func jumpToScrollY(_ y: CGFloat) {
+            guard let scrollView else { return }
+            let maxY = max(0, currentLayout.totalHeight - scrollView.contentSize.height)
+            let clamped = min(max(y, 0), maxY)
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: clamped))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            reportScrollMetrics(isScrolling: true)
+        }
+
+        /// Returns the exact on-screen visual rect of the tile in `hostView` coordinates,
+        /// accounting for single-selection 1.12x centered expansion & edge clamping so hero open/close matches 1:1.
+        private func rectInHostView(for assetId: String, includeSelectionZoom: Bool = true) -> CGRect? {
+            guard let hostView, let collectionView,
+                  collectionView.window != nil,
+                  let indexPath = currentLayout.assetIndexPaths[assetId],
+                  var frame = currentLayout.frame(for: indexPath) else {
+                return nil
+            }
+            if includeSelectionZoom && parent.selectedAssetIds.count == 1 && parent.selectedAssetIds.contains(assetId) {
+                let scale: CGFloat = 1.09
+                let extraHalfW = frame.width * (scale - 1.0) / 2.0
+                let extraHalfH = frame.height * (scale - 1.0) / 2.0
+                var edgeShiftX: CGFloat = 0
+                let contentW = collectionView.bounds.width
+                if contentW > 0 {
+                    if frame.minX - extraHalfW < 4 {
+                        edgeShiftX = 4 - (frame.minX - extraHalfW)
+                    } else if frame.maxX + extraHalfW > contentW - 4 {
+                        edgeShiftX = (contentW - 4) - (frame.maxX + extraHalfW)
+                    }
+                }
+                frame = CGRect(
+                    x: frame.minX - extraHalfW + edgeShiftX,
+                    y: frame.minY - extraHalfH,
+                    width: frame.width * scale,
+                    height: frame.height * scale
+                )
+            }
+            // Convert directly into the HeroMediaViewerOverlay coordinate anchor when available
+            // so grids nested below headers (Albums, Search, People, Tags, Trash, Locked Folder) align to 0.0pt.
+            if let overlayView = parent.bridge.overlayContainerView,
+               overlayView.window != nil,
+               overlayView.window === collectionView.window {
+                return collectionView.convert(frame, to: overlayView)
+            }
+            return collectionView.convert(frame, to: hostView)
+        }
+
+        private func scrollAssetIntoViewIfNeeded(_ assetId: String) {
+            guard let collectionView, let scrollView,
+                  let indexPath = currentLayout.assetIndexPaths[assetId],
+                  let frame = currentLayout.frame(for: indexPath) else {
+                return
+            }
+            let visible = collectionView.visibleRect
+            if !visible.contains(frame) {
+                let targetY = max(0, frame.midY - scrollView.contentSize.height / 2)
+                let maxY = max(0, currentLayout.totalHeight - scrollView.contentSize.height)
+                scrollView.contentView.scroll(to: NSPoint(x: 0, y: min(targetY, maxY)))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+                collectionView.layoutSubtreeIfNeeded()
+            }
+        }
+
+        func syncSelectionFromSwiftUI() {
+            guard let collectionView, !isUpdatingSelection else { return }
+            let desired = Set(parent.selectedAssetIds.compactMap { currentLayout.assetIndexPaths[$0] })
+            if collectionView.selectionIndexPaths != desired {
+                isUpdatingSelection = true
+                collectionView.selectionIndexPaths = desired
+                isUpdatingSelection = false
+            }
+        }
+
+        // MARK: - DataSource
+
+        func numberOfSections(in collectionView: NSCollectionView) -> Int {
+            currentLayout.sections.count
+        }
+
+        func collectionView(_ collectionView: NSCollectionView, numberOfItemsInSection section: Int) -> Int {
+            guard currentLayout.sections.indices.contains(section) else { return 0 }
+            return currentLayout.sections[section].items.count
+        }
+
+        func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
+            let item = collectionView.makeItem(withIdentifier: PhotoGridItem.identifier, for: indexPath)
+            guard let photoItem = item as? PhotoGridItem,
+                  let asset = currentLayout.asset(at: indexPath),
+                  let frame = currentLayout.frame(for: indexPath) else {
+                return item
+            }
+
+            let scale = collectionView.window?.backingScaleFactor ?? 2.0
+            let maxDim = Int((max(frame.width, frame.height) * scale).rounded())
+            let bucketedSize = max(128, ((maxDim + 63) / 64) * 64)
+            let sCount = asset.stackId.flatMap { parent.stackCounts[$0] } ?? 0
+            let expanded = asset.stackId.map { parent.expandedStackIds.contains($0) } ?? false
+
+            photoItem.isSingleSelectMode = (parent.selectedAssetIds.count <= 1)
+            let selectedMonths = selectedMonthKeys()
+            photoItem.isDimmedInMonth = selectedMonths.contains(asset.monthKey) && !parent.selectedAssetIds.contains(asset.id)
+            photoItem.onStackToggle = { [weak self] stackId in
+                self?.parent.onToggleStack(stackId)
+            }
+            photoItem.configure(
+                asset: asset,
+                stackCount: sCount,
+                isStackExpanded: expanded,
+                imageCache: parent.imageCache,
+                apiClient: parent.apiClient,
+                targetPixelSize: min(bucketedSize, 900)
+            )
+            photoItem.setHeroHidden(hiddenHeroAssetId != nil && hiddenHeroAssetId == asset.id)
+            return photoItem
+        }
+
+        func collectionView(
+            _ collectionView: NSCollectionView,
+            viewForSupplementaryElementOfKind kind: NSCollectionView.SupplementaryElementKind,
+            at indexPath: IndexPath
+        ) -> NSView {
+            let view = collectionView.makeSupplementaryView(
+                ofKind: kind,
+                withIdentifier: PhotoGridHeaderView.identifier,
+                for: indexPath
+            )
+            if let header = view as? PhotoGridHeaderView, currentLayout.sections.indices.contains(indexPath.section) {
+                let sec = currentLayout.sections[indexPath.section]
+                header.configure(title: sec.title, count: sec.items.count)
+            }
+            return view
+        }
+
+        // MARK: - Delegate (Cancellation, Selection, Drag-Out)
+
+        func collectionView(_ collectionView: NSCollectionView, didEndDisplaying item: NSCollectionViewItem, forRepresentedObjectAt indexPath: IndexPath) {
+            (item as? PhotoGridItem)?.cancelPendingWork()
+        }
+
+        func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) {
+            pushSelectionToSwiftUI(collectionView)
+        }
+
+        func collectionView(_ collectionView: NSCollectionView, didDeselectItemsAt indexPaths: Set<IndexPath>) {
+            pushSelectionToSwiftUI(collectionView)
+        }
+
+        private func selectedMonthKeys() -> Set<String> {
+            guard !parent.selectedAssetIds.isEmpty else { return [] }
+            var months = Set<String>()
+            for id in parent.selectedAssetIds {
+                if let ip = currentLayout.assetIndexPaths[id],
+                   let asset = currentLayout.asset(at: ip) {
+                    months.insert(asset.monthKey)
+                }
+            }
+            return months
+        }
+
+        private func updateVisibleSelectionStyles(isSingleSelect: Bool, animated: Bool) {
+            guard let collectionView else { return }
+            for item in collectionView.visibleItems() {
+                if let photoItem = item as? PhotoGridItem {
+                    let isSel = photoItem.assetId.map { parent.selectedAssetIds.contains($0) } ?? photoItem.isSelected
+                    photoItem.updateSelectionVisuals(isSingleSelect: isSingleSelect, selectedOverride: isSel, animated: animated)
+                }
+            }
+        }
+
+        func syncSelectionAfterToggle(_ collectionView: NSCollectionView) {
+            pushSelectionToSwiftUI(collectionView)
+        }
+
+        private func pushSelectionToSwiftUI(_ collectionView: NSCollectionView) {
+            guard !isUpdatingSelection else { return }
+            isUpdatingSelection = true
+            let prevCount = lastSelectedIds.count
+            let ids = Set(collectionView.selectionIndexPaths.compactMap { currentLayout.asset(at: $0)?.id })
+            parent.selectedAssetIds = ids
+            lastSelectedIds = ids
+            isUpdatingSelection = false
+
+            let isMulti = ids.count > 1
+            let wasMulti = prevCount > 1
+
+            if isMulti || wasMulti {
+                let width = scrollView?.contentSize.width ?? lastWidth
+                if width > 40 {
+                    recomputeLayout(
+                        width: width,
+                        assetsSig: lastAssetsSignature,
+                        stackSig: lastStackSignature,
+                        reloadCells: false,
+                        animated: true,
+                        syncSelectionIsSingle: !isMulti
+                    )
+                    return
+                }
+            }
+            updateVisibleSelectionStyles(isSingleSelect: !isMulti, animated: true)
+        }
+
+        func collectionView(_ collectionView: NSCollectionView, canDragItemsAt indexPaths: Set<IndexPath>, with event: NSEvent) -> Bool {
+            parent.dragExportProvider != nil && !indexPaths.isEmpty
+        }
+
+        func collectionView(_ collectionView: NSCollectionView, pasteboardWriterForItemAt indexPath: IndexPath) -> (any NSPasteboardWriting)? {
+            guard let asset = currentLayout.asset(at: indexPath),
+                  let provider = parent.dragExportProvider else {
+                return nil
+            }
+            return provider(asset)
+        }
+
+        // MARK: - Actions & Context Menu
+
+        func openAsset(at indexPath: IndexPath) {
+            guard let asset = currentLayout.asset(at: indexPath) else { return }
+            let rect = rectInHostView(for: asset.id)
+            parent.onOpenAsset(asset, rect)
+        }
+
+        func openFirstSelected() {
+            guard let first = collectionView?.selectionIndexPaths.sorted().first else { return }
+            openAsset(at: first)
+        }
+
+        func clearSelection() {
+            collectionView?.deselectAll(nil)
+            parent.selectedAssetIds = []
+        }
+
+        func triggerFavoriteSelected() {
+            let ids = Array(parent.selectedAssetIds)
+            if !ids.isEmpty { parent.onToggleFavorite(ids) }
+        }
+
+        func triggerDeleteSelected() {
+            let ids = Array(parent.selectedAssetIds)
+            if !ids.isEmpty {
+                if parent.isTrashMode {
+                    parent.onDeleteOrTrash(ids)
+                } else {
+                    parent.onDeleteOrTrash(ids)
+                }
+            }
+        }
+
+        func triggerCopySelected() {
+            let assets = selectedAssets()
+            if !assets.isEmpty { parent.onCopyAssets(assets) }
+        }
+
+        private func selectedAssets() -> [AssetRecord] {
+            let ids = parent.selectedAssetIds
+            return parent.assets.filter { ids.contains($0.id) }
+        }
+
+        func buildContextMenu(for indexPaths: [IndexPath]) -> NSMenu? {
+            let assets = indexPaths.compactMap { currentLayout.asset(at: $0) }
+            guard !assets.isEmpty else { return nil }
+            let ids = assets.map(\.id)
+            let menu = NSMenu()
+
+            if assets.count == 1, let single = assets.first {
+                let openItem = NSMenuItem(title: "Open", action: #selector(menuOpen(_:)), keyEquivalent: " ")
+                openItem.target = self
+                openItem.representedObject = indexPaths.first
+                menu.addItem(openItem)
+                menu.addItem(.separator())
+
+                let downloadItem = NSMenuItem(title: "Download Original…", action: #selector(menuDownload(_:)), keyEquivalent: "")
+                downloadItem.target = self
+                downloadItem.representedObject = single
+                menu.addItem(downloadItem)
+            }
+
+            if parent.isTrashMode {
+                let restoreItem = NSMenuItem(title: "Restore", action: #selector(menuRestore(_:)), keyEquivalent: "")
+                restoreItem.target = self
+                restoreItem.representedObject = ids
+                menu.addItem(restoreItem)
+
+                let permDelete = NSMenuItem(title: "Delete Permanently", action: #selector(menuDelete(_:)), keyEquivalent: "")
+                permDelete.target = self
+                permDelete.representedObject = ids
+                menu.addItem(permDelete)
+                return menu
+            }
+
+            let allFav = assets.allSatisfy(\.isFavorite)
+            let favItem = NSMenuItem(title: allFav ? "Remove from Favorites" : "Favorite", action: #selector(menuFavorite(_:)), keyEquivalent: "f")
+            favItem.keyEquivalentModifierMask = []
+            favItem.target = self
+            favItem.representedObject = ids
+            menu.addItem(favItem)
+
+            let copyItem = NSMenuItem(title: assets.count == 1 ? "Copy" : "Copy \(assets.count) Items", action: #selector(menuCopy(_:)), keyEquivalent: "c")
+            copyItem.keyEquivalentModifierMask = [.command]
+            copyItem.target = self
+            copyItem.representedObject = assets
+            menu.addItem(copyItem)
+
+            let shareItem = NSMenuItem(title: "Share…", action: #selector(menuShare(_:)), keyEquivalent: "")
+            shareItem.target = self
+            shareItem.representedObject = assets
+            menu.addItem(shareItem)
+
+            menu.addItem(.separator())
+
+            let albumItem = NSMenuItem(title: "Add to Album…", action: #selector(menuAddToAlbum(_:)), keyEquivalent: "")
+            albumItem.target = self
+            albumItem.representedObject = ids
+            menu.addItem(albumItem)
+
+            let tagItem = NSMenuItem(title: "Assign Tag…", action: #selector(menuTag(_:)), keyEquivalent: "")
+            tagItem.target = self
+            tagItem.representedObject = ids
+            menu.addItem(tagItem)
+
+            menu.addItem(.separator())
+
+            let trashItem = NSMenuItem(title: "Move to Trash", action: #selector(menuDelete(_:)), keyEquivalent: "")
+            trashItem.target = self
+            trashItem.representedObject = ids
+            menu.addItem(trashItem)
+            return menu
+        }
+
+        @objc private func menuOpen(_ sender: NSMenuItem) {
+            if let ip = sender.representedObject as? IndexPath { openAsset(at: ip) }
+        }
+        @objc private func menuDownload(_ sender: NSMenuItem) {
+            if let asset = sender.representedObject as? AssetRecord { parent.onDownloadOriginal(asset) }
+        }
+        @objc private func menuFavorite(_ sender: NSMenuItem) {
+            if let ids = sender.representedObject as? [String] { parent.onToggleFavorite(ids) }
+        }
+        @objc private func menuCopy(_ sender: NSMenuItem) {
+            if let assets = sender.representedObject as? [AssetRecord] { parent.onCopyAssets(assets) }
+        }
+        @objc private func menuShare(_ sender: NSMenuItem) {
+            if let assets = sender.representedObject as? [AssetRecord] { parent.onShareAssets(assets, collectionView) }
+        }
+        @objc private func menuAddToAlbum(_ sender: NSMenuItem) {
+            if let ids = sender.representedObject as? [String] { parent.onAddToAlbum(ids) }
+        }
+        @objc private func menuTag(_ sender: NSMenuItem) {
+            if let ids = sender.representedObject as? [String] { parent.onTagAssets(ids) }
+        }
+        @objc private func menuRestore(_ sender: NSMenuItem) {
+            if let ids = sender.representedObject as? [String] { parent.onRestore(ids) }
+        }
+        @objc private func menuDelete(_ sender: NSMenuItem) {
+            if let ids = sender.representedObject as? [String] { parent.onDeleteOrTrash(ids) }
+        }
+    }
+}
