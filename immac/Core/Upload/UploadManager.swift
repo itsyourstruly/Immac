@@ -17,6 +17,11 @@ enum UploadItemStatus: Sendable, Equatable {
     case cancelled
     case failed(String)
 
+    var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
+
     var label: String {
         switch self {
         case .queued: return "Queued"
@@ -54,7 +59,45 @@ struct UploadQueueItem: Identifiable, Sendable {
     var progress: Double = 0
     var status: UploadItemStatus = .queued
     var checksumHex: String?
+    /// The photo in Immich: the new upload, or the existing copy when skipped as a duplicate.
     var uploadedAssetId: String?
+    var isDuplicateTrashed: Bool = false
+    var isInUploadAlbum: Bool = false
+    /// Whether the album setting was on Auto when this upload finished. Turning Auto on later doesn't pick up older uploads.
+    var finishedInAutoMode: Bool = false
+
+    /// Motion clip of a Live Photo, uploaded together with `fileURL` as one item.
+    var liveVideoURL: URL?
+    var liveVideoAssetId: String?
+
+    /// Why it failed, in a few words.
+    var failureReason: String?
+
+    /// Set when the item came from a drop that shows its own progress.
+    var batchId: UUID?
+}
+
+/// Combined progress of files dropped together.
+struct UploadBatchProgress: Equatable {
+    var fraction: Double
+    var isFinished: Bool
+    var hasFailures: Bool
+
+    init(_ items: [UploadQueueItem]) {
+        let sum = items.reduce(0.0) { $0 + ($1.status.isFinished ? 1 : $1.progress) }
+        fraction = items.isEmpty ? 1 : min(max(sum / Double(items.count), 0), 1)
+        isFinished = items.allSatisfy(\.status.isFinished)
+        hasFailures = items.contains {
+            if case .failed = $0.status { return true }
+            return false
+        }
+    }
+}
+
+/// A photo or video to upload, with its motion clip when it is a Live Photo.
+struct UploadMediaFile: Sendable, Equatable {
+    let url: URL
+    var liveVideoURL: URL?
 }
 
 /// Disk-streamed hashing and `multipart/form-data` temporary file builder (constant ~1 MB RAM).
@@ -65,9 +108,8 @@ enum StreamingUploadBuilder {
         let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
         var hasher = Insecure.SHA1()
-        while autoreleasepool(invoking: {
-            let data = (try? handle.read(upToCount: chunkSize)) ?? nil
-            guard let chunk = data, !chunk.isEmpty else { return false }
+        while try autoreleasepool(invoking: {
+            guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else { return false }
             hasher.update(data: chunk)
             return true
         }) {}
@@ -78,9 +120,8 @@ enum StreamingUploadBuilder {
         let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
         var hasher = Insecure.SHA1()
-        while autoreleasepool(invoking: {
-            let data = (try? handle.read(upToCount: chunkSize)) ?? nil
-            guard let chunk = data, !chunk.isEmpty else { return false }
+        while try autoreleasepool(invoking: {
+            guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else { return false }
             hasher.update(data: chunk)
             return true
         }) {}
@@ -88,6 +129,8 @@ enum StreamingUploadBuilder {
     }
 
     /// Streams a valid `multipart/form-data` payload directly to a temp file on disk.
+    /// Video duration is left out: Immich reads it from the file, and v2 and v3+ expect different formats.
+    /// Throws, and removes the partial temp file, if the source can't be read or the temp file can't be written.
     static func buildMultipartFile(
         sourceFileURL: URL,
         deviceAssetId: String,
@@ -95,8 +138,8 @@ enum StreamingUploadBuilder {
         fileCreatedAt: Date,
         fileModifiedAt: Date,
         filename: String,
-        durationSeconds: Double?,
         mimeType: String,
+        extraFields: [(name: String, value: String)] = [],
         boundary: String = "immac-\(UUID().uuidString)"
     ) throws -> (tempFileURL: URL, boundary: String) {
         let fm = FileManager.default
@@ -106,7 +149,11 @@ enum StreamingUploadBuilder {
         }
 
         let writer = try FileHandle(forWritingTo: tempURL)
-        defer { try? writer.close() }
+        var finished = false
+        defer {
+            try? writer.close()
+            if !finished { try? fm.removeItem(at: tempURL) }
+        }
 
         func writeString(_ string: String) throws {
             if let data = string.data(using: .utf8) {
@@ -128,8 +175,8 @@ enum StreamingUploadBuilder {
         try appendField(name: "fileCreatedAt", value: isoCreated)
         try appendField(name: "fileModifiedAt", value: isoModified)
         try appendField(name: "filename", value: filename)
-        if let durationSeconds, durationSeconds.isFinite && durationSeconds > 0 {
-            try appendField(name: "duration", value: MediaFormatting.formatSeconds(durationSeconds))
+        for field in extraFields {
+            try appendField(name: field.name, value: field.value)
         }
 
         // File part header
@@ -140,14 +187,14 @@ enum StreamingUploadBuilder {
         // Stream source bytes in 1 MB chunks
         let reader = try FileHandle(forReadingFrom: sourceFileURL)
         defer { try? reader.close() }
-        while autoreleasepool(invoking: {
-            let chunk = (try? reader.read(upToCount: chunkSize)) ?? nil
-            guard let data = chunk, !data.isEmpty else { return false }
-            try? writer.write(contentsOf: data)
+        while try autoreleasepool(invoking: {
+            guard let data = try reader.read(upToCount: chunkSize), !data.isEmpty else { return false }
+            try writer.write(contentsOf: data)
             return true
         }) {}
 
         try writeString("\r\n--\(boundary)--\r\n")
+        finished = true
         return (tempURL, boundary)
     }
 
@@ -188,6 +235,48 @@ enum StreamingUploadBuilder {
         return results
     }
 
+    /// Groups each Live Photo's still and motion clip, matched by the identifier Apple writes into both files.
+    static func pairLivePhotos(in urls: [URL]) async -> [UploadMediaFile] {
+        let movies = urls.filter { $0.pathExtension.lowercased() == "mov" }
+        guard !movies.isEmpty, movies.count < urls.count else { return urls.map { UploadMediaFile(url: $0) } }
+
+        var movieById: [String: URL] = [:]
+        for movie in movies {
+            if let id = await liveVideoIdentifier(for: movie), movieById[id] == nil {
+                movieById[id] = movie
+            }
+        }
+        guard !movieById.isEmpty else { return urls.map { UploadMediaFile(url: $0) } }
+
+        let movieSet = Set(movies)
+        var movieByStill: [URL: URL] = [:]
+        for url in urls where !movieSet.contains(url) {
+            guard let id = livePhotoIdentifier(for: url), let movie = movieById.removeValue(forKey: id) else { continue }
+            movieByStill[url] = movie
+        }
+        let pairedMovies = Set(movieByStill.values)
+        return urls.filter { !pairedMovies.contains($0) }.map {
+            UploadMediaFile(url: $0, liveVideoURL: movieByStill[$0])
+        }
+    }
+
+    private static func livePhotoIdentifier(for url: URL) -> String? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let maker = properties[kCGImagePropertyMakerAppleDictionary] as? [String: Any] else { return nil }
+        // Key 17 of Apple's maker note is the Live Photo content identifier
+        return maker["17"] as? String
+    }
+
+    private static func liveVideoIdentifier(for url: URL) async -> String? {
+        guard let metadata = try? await AVURLAsset(url: url).load(.metadata),
+              let item = AVMetadataItem.metadataItems(
+                  from: metadata,
+                  filteredByIdentifier: .quickTimeMetadataContentIdentifier
+              ).first else { return nil }
+        return try? await item.load(.stringValue)
+    }
+
     static func generateLocalThumbnail(for url: URL, maxPixelSize: Int = 96) -> NSImage? {
         if let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image) || type.conforms(to: .rawImage) {
             if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
@@ -218,21 +307,36 @@ enum StreamingUploadBuilder {
 final class UploadManager {
     var items: [UploadQueueItem] = []
     var isProcessing: Bool = false
+    /// Everything sent so far, to measure the speed with.
+    @ObservationIgnored private(set) var bytesSent: Int64 = 0
+    @ObservationIgnored private var hasFailedSinceStart = false
+    /// Called when uploading starts, and when it ends with whether any upload failed.
+    @ObservationIgnored var onRunningChanged: ((_ isRunning: Bool, _ hasFailures: Bool) -> Void)?
     var maxConcurrentUploads: Int = 3
 
     private let apiClient: ImmichAPIClient
     private let deviceId: String
+    private let settings: AppSettings
     private let onBatchCompleted: @MainActor () -> Void
+    /// Called for each file that needs no further upload: uploaded, already in Immich, or cancelled by the person.
+    @ObservationIgnored var onFileHandled: ((URL) -> Void)?
+    @ObservationIgnored var onAlbumsChanged: (() -> Void)?
+    private(set) var isAddingToAlbum = false
+    private(set) var albumError: String?
+    @ObservationIgnored private var incomingURLs: [URL] = []
+    @ObservationIgnored private var intakeTask: Task<Void, Never>?
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
     private var pumpTask: Task<Void, Never>?
 
     init(
         apiClient: ImmichAPIClient,
         deviceId: String,
+        settings: AppSettings,
         onBatchCompleted: @escaping @MainActor () -> Void
     ) {
         self.apiClient = apiClient
         self.deviceId = deviceId
+        self.settings = settings
         self.onBatchCompleted = onBatchCompleted
     }
 
@@ -249,13 +353,17 @@ final class UploadManager {
         return min(max(sum / Double(relevant.count), 0), 1)
     }
 
-    var statusSummary: String? {
-        let uploading = items.filter { $0.status == .uploading }.count
-        let queued = items.filter { $0.status == .queued || $0.status == .hashing || $0.status == .checkingDuplicate }.count
-        if uploading > 0 || queued > 0 {
-            return "Uploading \(uploading + queued) item\(uploading + queued == 1 ? "" : "s")…"
+    /// Every file counts the same.
+    var parts: [TransferPart] {
+        items.map { item in
+            let phase: TransferPart.Phase = switch item.status {
+            case .completed, .duplicate: .succeeded
+            case .cancelled: .cancelled
+            case .failed: .failed
+            default: .running
+            }
+            return TransferPart(id: item.id, fraction: item.progress, phase: phase)
         }
-        return nil
     }
 
     func openUploadPanel() {
@@ -270,44 +378,71 @@ final class UploadManager {
         enqueue(urls: panel.urls)
     }
 
+    /// Files that arrive together are collected briefly, because a drop delivers them one at a time
+    /// and a Live Photo's two files must be seen together to be paired.
     func enqueue(urls: [URL]) {
-        Task {
-            let scanned = await Task.detached(priority: .userInitiated) {
-                StreamingUploadBuilder.scanMediaURLs(from: urls)
-            }.value
-            guard !scanned.isEmpty else { return }
+        incomingURLs.append(contentsOf: urls)
+        guard intakeTask == nil else { return }
+        intakeTask = Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            let batch = incomingURLs
+            incomingURLs = []
+            intakeTask = nil
+            await addToQueue(batch)
+        }
+    }
 
-            let fm = FileManager.default
-            var newItems: [UploadQueueItem] = []
-            for url in scanned {
-                let attrs = try? fm.attributesOfItem(atPath: url.path)
-                let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-                let id = UUID()
-                newItems.append(
-                    UploadQueueItem(
-                        id: id,
-                        fileURL: url,
-                        filename: url.lastPathComponent,
-                        fileSize: size
-                    )
-                )
-            }
-            items.insert(contentsOf: newItems, at: 0)
+    /// Queues files dropped together. Returns an id to follow them by, or `nil` if there was nothing to upload.
+    func uploadBatch(urls: [URL]) async -> UUID? {
+        let id = UUID()
+        await addToQueue(urls, batchId: id)
+        return items.contains { $0.batchId == id } ? id : nil
+    }
 
-            // Generate local preview thumbnails asynchronously
-            for item in newItems {
-                Task.detached(priority: .utility) {
-                    let thumb = StreamingUploadBuilder.generateLocalThumbnail(for: item.fileURL)
-                    await MainActor.run {
-                        if let thumb, let idx = self.items.firstIndex(where: { $0.id == item.id }) {
-                            self.items[idx].thumbnail = thumb
-                        }
+    func batchProgress(_ id: UUID) -> UploadBatchProgress {
+        UploadBatchProgress(items.filter { $0.batchId == id })
+    }
+
+    /// The batch's items in Immich, including ones that were already there.
+    func uploadedAssetIds(inBatch id: UUID) -> [String] {
+        items.filter { $0.batchId == id }.compactMap(\.uploadedAssetId)
+    }
+
+    private func addToQueue(_ urls: [URL], batchId: UUID? = nil) async {
+        let files = await Task.detached(priority: .userInitiated) {
+            await StreamingUploadBuilder.pairLivePhotos(in: StreamingUploadBuilder.scanMediaURLs(from: urls))
+        }.value
+        guard !files.isEmpty else { return }
+
+        func size(of url: URL) -> Int64 {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        }
+        let newItems = files.map { file in
+            UploadQueueItem(
+                id: UUID(),
+                fileURL: file.url,
+                filename: file.url.lastPathComponent,
+                fileSize: size(of: file.url) + (file.liveVideoURL.map(size(of:)) ?? 0),
+                liveVideoURL: file.liveVideoURL,
+                batchId: batchId
+            )
+        }
+        items.insert(contentsOf: newItems, at: 0)
+
+        // Generate local preview thumbnails asynchronously
+        for item in newItems {
+            Task.detached(priority: .utility) {
+                let thumb = StreamingUploadBuilder.generateLocalThumbnail(for: item.fileURL)
+                await MainActor.run {
+                    if let thumb, let idx = self.items.firstIndex(where: { $0.id == item.id }) {
+                        self.items[idx].thumbnail = thumb
                     }
                 }
             }
-
-            startPumpIfNeeded()
         }
+
+        startPumpIfNeeded()
     }
 
     func cancelItem(id: UUID) {
@@ -315,7 +450,86 @@ final class UploadManager {
         activeTasks.removeValue(forKey: id)
         if let idx = items.firstIndex(where: { $0.id == id }) {
             items[idx].status = .cancelled
+            reportHandled(items[idx])
         }
+    }
+
+    private func reportHandled(_ item: UploadQueueItem) {
+        onFileHandled?(item.fileURL)
+        if let video = item.liveVideoURL { onFileHandled?(video) }
+    }
+
+    func markRestored(id: UUID) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        items[idx].isDuplicateTrashed = false
+    }
+
+    // MARK: - Upload album
+
+    /// New uploads not yet in the upload album. Skipped duplicates were in Immich before, so they don't count.
+    private var itemsAwaitingAlbum: [UploadQueueItem] {
+        let isAuto = settings.uploadAlbumMode == .auto
+        return items.filter {
+            $0.status == .completed && !$0.isInUploadAlbum && $0.uploadedAssetId != nil
+                && (!isAuto || $0.finishedInAutoMode)
+        }
+    }
+
+    /// Title for the "Add to album" button, or `nil` when there is nothing to offer.
+    /// In Auto it only appears if adding failed, as a way to try again.
+    var albumButtonTitle: String? {
+        switch settings.uploadAlbumMode {
+        case .off: return nil
+        case .auto where albumError == nil: return nil
+        default: break
+        }
+        return itemsAwaitingAlbum.isEmpty ? nil : "Add to \(settings.resolvedUploadAlbumName)"
+    }
+
+    func addFinishedToAlbum() async {
+        let waiting = itemsAwaitingAlbum
+        guard !waiting.isEmpty, !isAddingToAlbum else { return }
+        isAddingToAlbum = true
+        defer { isAddingToAlbum = false }
+        do {
+            let albumId = try await resolveUploadAlbum()
+            let results = try await apiClient.addAssetsToAlbum(
+                albumId: albumId,
+                assetIds: Array(Set(waiting.compactMap(\.uploadedAssetId)))
+            )
+            // "duplicate" means the photo was already in the album
+            let added = Set(results.filter { $0.success || $0.error == "duplicate" }.map(\.id))
+            var missed = 0
+            for item in waiting {
+                guard let assetId = item.uploadedAssetId, added.contains(assetId) else {
+                    missed += 1
+                    continue
+                }
+                if let idx = items.firstIndex(where: { $0.id == item.id }) { items[idx].isInUploadAlbum = true }
+            }
+            albumError = missed == 0 ? nil : "Couldn't add \(missed) item\(missed == 1 ? "" : "s")"
+            onAlbumsChanged?()
+        } catch {
+            albumError = "Couldn't add to album: \(error.localizedDescription)"
+        }
+    }
+
+    /// The chosen album, or one with the chosen name, created if it doesn't exist.
+    private func resolveUploadAlbum() async throws -> String {
+        let name = settings.resolvedUploadAlbumName
+        let userId = try await apiClient.fetchCurrentUser().id
+        let editable = try await apiClient.fetchAlbums().filter {
+            ["owner", "editor"].contains($0.role(for: userId))
+        }
+        let album: AlbumDTO
+        if let chosen = editable.first(where: { $0.id == settings.uploadAlbumId }) ?? editable.first(where: { $0.albumName == name }) {
+            album = chosen
+        } else {
+            album = try await apiClient.createAlbum(CreateAlbumRequest(albumName: name))
+        }
+        if settings.uploadAlbumId != album.id { settings.uploadAlbumId = album.id }
+        if settings.uploadAlbumName != album.albumName { settings.uploadAlbumName = album.albumName }
+        return album.id
     }
 
     func retryItem(id: UUID) {
@@ -330,9 +544,14 @@ final class UploadManager {
         items.removeAll { $0.status.isFinished }
     }
 
+    /// Marks the motion clip's entry in a duplicate check, which otherwise uses the item's id.
+    private static let liveVideoSuffix = "-live"
+
     private func startPumpIfNeeded() {
         guard pumpTask == nil else { return }
         isProcessing = true
+        hasFailedSinceStart = false
+        onRunningChanged?(true, false)
         pumpTask = Task { @MainActor in
             var uploadedAny = false
             while true {
@@ -345,8 +564,12 @@ final class UploadManager {
                         guard let idx = items.firstIndex(where: { $0.id == id }) else { continue }
                         items[idx].status = .hashing
                         let url = items[idx].fileURL
-                        let shaBase64 = await Task.detached(priority: .utility) {
-                            try? StreamingUploadBuilder.computeSHA1Base64(fileURL: url)
+                        let liveVideoURL = items[idx].liveVideoURL
+                        let (shaBase64, liveVideoSHA) = await Task.detached(priority: .utility) {
+                            (
+                                try? StreamingUploadBuilder.computeSHA1Base64(fileURL: url),
+                                liveVideoURL.flatMap { try? StreamingUploadBuilder.computeSHA1Base64(fileURL: $0) }
+                            )
                         }.value
                         guard let i2 = items.firstIndex(where: { $0.id == id }),
                               items[i2].status == .hashing else { continue }
@@ -354,35 +577,48 @@ final class UploadManager {
                             items[i2].checksumHex = shaBase64
                             items[i2].status = .checkingDuplicate
                             checkItems.append(BulkUploadCheckItem(id: id.uuidString, checksum: shaBase64))
+                            if let liveVideoSHA {
+                                checkItems.append(BulkUploadCheckItem(id: id.uuidString + Self.liveVideoSuffix, checksum: liveVideoSHA))
+                            }
                         } else {
                             items[i2].status = .failed("Read error")
+                            items[i2].failureReason = "Couldn't read the file"
+                            hasFailedSinceStart = true
                         }
                     }
 
                     if !checkItems.isEmpty {
+                        var toUpload: [UUID] = []
                         if let checkResp = try? await apiClient.bulkUploadCheck(checkItems) {
                             for res in checkResp.results {
+                                let isDuplicate = res.action.lowercased() == "reject" && res.reason?.lowercased() == "duplicate"
+                                if res.id.hasSuffix(Self.liveVideoSuffix) {
+                                    // The clip is already in Immich, so link that copy instead of sending it again
+                                    if isDuplicate, res.isTrashed != true,
+                                       let idx = items.firstIndex(where: { $0.id.uuidString + Self.liveVideoSuffix == res.id }) {
+                                        items[idx].liveVideoAssetId = res.assetId
+                                    }
+                                    continue
+                                }
                                 guard let uuid = UUID(uuidString: res.id),
-                                      let idx = items.firstIndex(where: { $0.id == uuid }) else { continue }
-                                if res.action.lowercased() == "reject" && res.reason?.lowercased() == "duplicate" {
+                                      let idx = items.firstIndex(where: { $0.id == uuid }),
+                                      items[idx].status == .checkingDuplicate else { continue }
+                                if isDuplicate {
+                                    items[idx].uploadedAssetId = res.assetId
+                                    items[idx].isDuplicateTrashed = res.isTrashed == true
                                     items[idx].status = .duplicate
+                                    reportHandled(items[idx])
                                     items[idx].progress = 1.0
                                 } else {
-                                    items[idx].status = .uploading
-                                    let uploaded = await uploadSingleItem(id: uuid)
-                                    if uploaded { uploadedAny = true }
+                                    toUpload.append(uuid)
                                 }
                             }
                         } else {
                             // If bulk check fails, proceed to upload (server still dedupes)
-                            for c in checkItems {
-                                guard let uuid = UUID(uuidString: c.id),
-                                      let idx = items.firstIndex(where: { $0.id == uuid }) else { continue }
-                                items[idx].status = .uploading
-                                let uploaded = await uploadSingleItem(id: uuid)
-                                if uploaded { uploadedAny = true }
-                            }
+                            toUpload = checkItems.compactMap { UUID(uuidString: $0.id) }
                         }
+                        if await uploadItems(toUpload) { uploadedAny = true }
+                        if settings.uploadAlbumMode == .auto { await addFinishedToAlbum() }
                     }
                     continue
                 }
@@ -399,91 +635,93 @@ final class UploadManager {
             if uploadedAny {
                 onBatchCompleted()
             }
+            onRunningChanged?(false, hasFailedSinceStart)
+        }
+    }
+
+    /// Uploads the given items, at most `maxConcurrentUploads` at a time. Returns whether any succeeded.
+    private func uploadItems(_ ids: [UUID]) async -> Bool {
+        let limit = max(1, maxConcurrentUploads)
+        return await withTaskGroup(of: Bool.self) { group in
+            var pending = ids.makeIterator()
+            var uploadedAny = false
+            for _ in 0..<limit {
+                guard let id = pending.next() else { break }
+                group.addTask { await self.uploadSingleItem(id: id) }
+            }
+            while let uploaded = await group.next() {
+                if uploaded { uploadedAny = true }
+                if let id = pending.next() {
+                    group.addTask { await self.uploadSingleItem(id: id) }
+                }
+            }
+            return uploadedAny
         }
     }
 
     private func uploadSingleItem(id: UUID) async -> Bool {
-        guard let idx = items.firstIndex(where: { $0.id == id }) else { return false }
+        // Skip items cancelled while they waited for a free slot.
+        guard let idx = items.firstIndex(where: { $0.id == id }),
+              items[idx].status == .checkingDuplicate else { return false }
+        items[idx].status = .uploading
         let fileURL = items[idx].fileURL
-        let filename = items[idx].filename
-        let devId = self.deviceId
-        let api = self.apiClient
+        let liveVideoURL = items[idx].liveVideoURL
+        let existingLiveVideoId = items[idx].liveVideoAssetId
+
+        // A Live Photo's clip and still share one progress bar, split by size.
+        func fileSize(_ url: URL) -> Double {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            return (attrs?[.size] as? NSNumber)?.doubleValue ?? 0
+        }
+        let clipBytes = existingLiveVideoId == nil ? (liveVideoURL.map(fileSize) ?? 0) : 0
+        let clipShare = clipBytes / max(clipBytes + fileSize(fileURL), 1)
 
         var succeeded = false
         let task = Task { @MainActor in
-            while self.activeTasks.count >= self.maxConcurrentUploads {
-                try? await Task.sleep(for: .milliseconds(120))
-                if Task.isCancelled { return }
-            }
-
-            var tempMultipartURL: URL?
-            defer {
-                if let temp = tempMultipartURL {
-                    try? FileManager.default.removeItem(at: temp)
-                }
-                self.activeTasks.removeValue(forKey: id)
-            }
-
+            defer { self.activeTasks.removeValue(forKey: id) }
             do {
-                let fm = FileManager.default
-                let attrs = try fm.attributesOfItem(atPath: fileURL.path)
-                let created = (attrs[.creationDate] as? Date) ?? Date()
-                let modified = (attrs[.modificationDate] as? Date) ?? created
-                let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-                let devAssetId = "\(filename)-\(size)-\(Int(modified.timeIntervalSince1970))"
-
-                let utType = UTType(filenameExtension: fileURL.pathExtension)
-                let mimeType = utType?.preferredMIMEType ?? "application/octet-stream"
-                var durationSeconds: Double? = nil
-                if utType?.conforms(to: .movie) == true || utType?.conforms(to: .video) == true {
-                    let avAsset = AVURLAsset(url: fileURL)
-                    if let cm = try? await avAsset.load(.duration), cm.seconds.isFinite {
-                        durationSeconds = cm.seconds
-                    }
-                }
-
-                let (tempURL, boundary) = try await Task.detached(priority: .utility) {
-                    try StreamingUploadBuilder.buildMultipartFile(
-                        sourceFileURL: fileURL,
-                        deviceAssetId: devAssetId,
-                        deviceId: devId,
-                        fileCreatedAt: created,
-                        fileModifiedAt: modified,
-                        filename: filename,
-                        durationSeconds: durationSeconds,
-                        mimeType: mimeType
-                    )
-                }.value
-                tempMultipartURL = tempURL
-
-                try Task.checkCancellation()
-
-                let response = try await api.uploadMultipartFile(
-                    fileURL: tempURL,
-                    boundary: boundary
-                ) { sent, total in
-                    guard total > 0 else { return }
-                    let pct = min(max(Double(sent) / Double(total), 0), 1)
-                    Task { @MainActor in
+                var fields: [(name: String, value: String)] = []
+                if let liveVideoURL {
+                    let videoId: String
+                    if let existingLiveVideoId {
+                        videoId = existingLiveVideoId
+                    } else {
+                        videoId = try await self.uploadFile(
+                            liveVideoURL,
+                            extraFields: [(name: "visibility", value: "hidden")]
+                        ) { self.setProgress($0 * clipShare, for: id) }.id
                         if let i = self.items.firstIndex(where: { $0.id == id }) {
-                            self.items[i].progress = pct
+                            self.items[i].liveVideoAssetId = videoId
                         }
                     }
+                    fields.append((name: "livePhotoVideoId", value: videoId))
+                }
+
+                let response = try await self.uploadFile(fileURL, extraFields: fields) {
+                    self.setProgress(clipShare + $0 * (1 - clipShare), for: id)
                 }
 
                 if let i = self.items.firstIndex(where: { $0.id == id }) {
                     self.items[i].uploadedAssetId = response.id
                     self.items[i].progress = 1.0
                     self.items[i].status = (response.status?.lowercased() == "duplicate") ? .duplicate : .completed
-                    if self.items[i].status == .completed { succeeded = true }
+                    if self.items[i].status == .completed {
+                        succeeded = true
+                        self.items[i].finishedInAutoMode = self.settings.uploadAlbumMode == .auto
+                    }
+                    self.reportHandled(self.items[i])
                 }
             } catch is CancellationError {
-                if let i = self.items.firstIndex(where: { $0.id == id }) {
+                if let i = self.items.firstIndex(where: { $0.id == id }), self.items[i].status == .uploading {
                     self.items[i].status = .cancelled
                 }
             } catch {
                 if let i = self.items.firstIndex(where: { $0.id == id }) {
                     self.items[i].status = .failed(error.localizedDescription)
+                    self.items[i].failureReason = ShortReason.of(error)
+                    self.hasFailedSinceStart = true
+                    // Check for the clip again on retry, in case it was the problem
+                    self.items[i].liveVideoAssetId = nil
                 }
             }
         }
@@ -491,5 +729,68 @@ final class UploadManager {
         activeTasks[id] = task
         await task.value
         return succeeded
+    }
+
+    private func setProgress(_ progress: Double, for id: UUID) {
+        if let i = items.firstIndex(where: { $0.id == id }), items[i].status == .uploading {
+            bytesSent += Int64(max(progress - items[i].progress, 0) * Double(items[i].fileSize))
+            items[i].progress = progress
+        }
+    }
+
+    /// Uploads a photo made by the editor and returns its id. It stays out of the upload queue.
+    func uploadEditedPhoto(_ data: Data, fileName: String, createdAt: Date, visibility: String) async throws -> String {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("immac-edit-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent((fileName as NSString).lastPathComponent)
+        try await Task.detached(priority: .userInitiated) {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try data.write(to: file)
+        }.value
+        return try await uploadEditedFile(file, createdAt: createdAt, visibility: visibility) { _ in }
+    }
+
+    /// Uploads a file the app made, dated like the original. Returns its id in Immich.
+    func uploadEditedFile(
+        _ file: URL, createdAt: Date, visibility: String, onProgress: @escaping @MainActor @Sendable (Double) -> Void
+    ) async throws -> String {
+        try FileManager.default.setAttributes([.creationDate: createdAt, .modificationDate: createdAt], ofItemAtPath: file.path)
+        return try await uploadFile(file, extraFields: [("visibility", visibility.lowercased())], onProgress: onProgress).id
+    }
+
+    private func uploadFile(
+        _ fileURL: URL,
+        extraFields: [(name: String, value: String)],
+        onProgress: @escaping @MainActor @Sendable (Double) -> Void
+    ) async throws -> AssetUploadResponse {
+        try Task.checkCancellation()
+        let filename = fileURL.lastPathComponent
+        let deviceId = self.deviceId
+        let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let created = (attrs[.creationDate] as? Date) ?? Date()
+        let modified = (attrs[.modificationDate] as? Date) ?? created
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mimeType = UTType(filenameExtension: fileURL.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+
+        let (tempURL, boundary) = try await Task.detached(priority: .utility) {
+            try StreamingUploadBuilder.buildMultipartFile(
+                sourceFileURL: fileURL,
+                deviceAssetId: "\(filename)-\(size)-\(Int(modified.timeIntervalSince1970))",
+                deviceId: deviceId,
+                fileCreatedAt: created,
+                fileModifiedAt: modified,
+                filename: filename,
+                mimeType: mimeType,
+                extraFields: extraFields
+            )
+        }.value
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        try Task.checkCancellation()
+        return try await apiClient.uploadMultipartFile(fileURL: tempURL, boundary: boundary) { sent, total in
+            guard total > 0 else { return }
+            let fraction = min(max(Double(sent) / Double(total), 0), 1)
+            Task { @MainActor in onProgress(fraction) }
+        }
     }
 }

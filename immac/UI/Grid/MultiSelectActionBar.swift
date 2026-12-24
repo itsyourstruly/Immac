@@ -57,7 +57,7 @@ struct MultiSelectActionBar: View {
                         .frame(width: 26, height: 26)
                 }
                 .buttonStyle(.borderless)
-                .help("Assign Tag")
+                .help("Tags")
 
                 Button {
                     showDownloadPopover.toggle()

@@ -1,22 +1,26 @@
 import Foundation
 
 /// Engine.IO v4 / Socket.IO v4 WebSocket client connecting to `/api/socket.io/?EIO=4&transport=websocket`
-/// with header auth. Routes server push events into a 600ms debounced delta sync.
+/// with header auth. Reports every server event that a sync should follow.
 actor ImmichWebSocketClient {
     private let api: ImmichAPIClient
     private let onStatusChanged: @MainActor @Sendable (ConnectionMode) -> Void
-    private let onDebouncedSyncEvent: @MainActor @Sendable () -> Void
+    private let onServerChanged: @MainActor @Sendable () -> Void
 
     private var socketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
-    private var debounceTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var shouldRun = false
     private var reconnectAttempt = 0
     private let session = URLSession(configuration: .default)
 
     private static let relevantEvents: Set<String> = [
+        "AssetUploadReadyV1",
         "AssetUploadReadyV2",
+        "AssetEditReadyV1",
+        "AssetEditReadyV2",
+        "on_album_update",
+        "on_asset_hidden",
         "on_upload_success",
         "on_asset_delete",
         "on_asset_trash",
@@ -30,11 +34,11 @@ actor ImmichWebSocketClient {
     init(
         api: ImmichAPIClient,
         onStatusChanged: @escaping @MainActor @Sendable (ConnectionMode) -> Void,
-        onDebouncedSyncEvent: @escaping @MainActor @Sendable () -> Void
+        onServerChanged: @escaping @MainActor @Sendable () -> Void
     ) {
         self.api = api
         self.onStatusChanged = onStatusChanged
-        self.onDebouncedSyncEvent = onDebouncedSyncEvent
+        self.onServerChanged = onServerChanged
     }
 
     func start() {
@@ -50,8 +54,6 @@ actor ImmichWebSocketClient {
         reconnectTask = nil
         receiveTask?.cancel()
         receiveTask = nil
-        debounceTask?.cancel()
-        debounceTask = nil
         socketTask?.cancel(with: .normalClosure, reason: nil)
         socketTask = nil
         let cb = onStatusChanged
@@ -132,20 +134,8 @@ actor ImmichWebSocketClient {
                let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
                let eventName = arr.first as? String {
                 if Self.relevantEvents.contains(eventName) {
-                    scheduleDebouncedSync()
+                    await onServerChanged()
                 }
-            }
-        }
-    }
-
-    private func scheduleDebouncedSync() {
-        debounceTask?.cancel()
-        let callback = onDebouncedSyncEvent
-        debounceTask = Task {
-            try? await Task.sleep(for: .milliseconds(600))
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                callback()
             }
         }
     }

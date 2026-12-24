@@ -92,7 +92,7 @@ struct ServerStorageDTO: Codable, Sendable, Equatable {
     let diskUsagePercentage: Double?
 }
 
-struct StorageSummary: Sendable, Equatable {
+struct StorageSummary: Codable, Sendable, Equatable {
     let usedBytes: Int64
     let totalBytes: Int64
     let label: String
@@ -443,9 +443,25 @@ struct AssetUpdateRequest: Codable, Sendable {
     var dateTimeOriginal: String?
     var latitude: Double?
     var longitude: Double?
+    /// 1...5 stars. Immich v3+ rejects 0, so 0 is sent as an explicit `null` (unrated); `nil` leaves the rating alone.
     var rating: Int?
     var isFavorite: Bool?
     var visibility: String?
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(description, forKey: .description)
+        try c.encodeIfPresent(dateTimeOriginal, forKey: .dateTimeOriginal)
+        try c.encodeIfPresent(latitude, forKey: .latitude)
+        try c.encodeIfPresent(longitude, forKey: .longitude)
+        if rating == 0 {
+            try c.encodeNil(forKey: .rating)
+        } else {
+            try c.encodeIfPresent(rating, forKey: .rating)
+        }
+        try c.encodeIfPresent(isFavorite, forKey: .isFavorite)
+        try c.encodeIfPresent(visibility, forKey: .visibility)
+    }
 }
 
 struct BulkAssetUpdateRequest: Codable, Sendable {
@@ -457,6 +473,11 @@ struct BulkAssetUpdateRequest: Codable, Sendable {
     var latitude: Double?
     var longitude: Double?
     var rating: Int?
+}
+
+struct AuthStatusDTO: Codable, Sendable {
+    /// Whether the account has a PIN code, which the Locked Folder needs.
+    let pinCode: Bool?
 }
 
 struct BulkAssetIdsRequest: Codable, Sendable {
@@ -731,17 +752,19 @@ struct SyncStreamRequest: Codable, Sendable {
     let types: [String]
     let reset: Bool?
 
-    static let v2Types: [String] = [
+    /// Accepted by Immich v3 and v4. One unknown type makes the server reject the whole request.
+    static let modernTypes: [String] = [
         "AssetsV2", "AssetExifsV1",
-        "AlbumsV1", "AlbumToAssetsV1",
+        "AlbumsV2", "AlbumToAssetsV1",
         "PeopleV1", "MemoriesV1", "MemoryToAssetsV1",
         "PartnersV1", "StacksV1"
     ]
 
-    static let defaultTypes: [String] = [
+    /// Accepted by Immich v2.
+    static let legacyTypes: [String] = [
         "AssetsV1", "AssetExifsV1",
-        "AlbumsV1", "AlbumAssetsV1",
-        "PeopleV1", "MemoriesV1", "MemoryAssetsV1",
+        "AlbumsV1", "AlbumToAssetsV1",
+        "PeopleV1", "MemoriesV1", "MemoryToAssetsV1",
         "PartnersV1", "StacksV1"
     ]
 }
@@ -1015,6 +1038,8 @@ struct SyncDeleteDTO: Codable, Sendable {
     let assetId: String?
     let albumId: String?
     let memoryId: String?
+    let personId: String?
+    let stackId: String?
     let userId: String?
 }
 
@@ -1119,6 +1144,7 @@ struct BulkUploadCheckResult: Codable, Sendable {
     let action: String
     let assetId: String?
     let reason: String?
+    let isTrashed: Bool?
 }
 
 struct BulkUploadCheckResponse: Codable, Sendable {
@@ -1227,6 +1253,13 @@ struct AlbumDTO: Codable, Sendable, Equatable, Identifiable {
     let isActivityEnabled: Bool?
     let assetCount: Int?
     let albumUsers: [AlbumUserDTO]?
+
+    /// "owner", "editor" or "viewer". Immich v2 names the owner in `ownerId`; v3+ lists them in `albumUsers`.
+    func role(for userId: String?) -> String? {
+        guard let userId else { return nil }
+        if ownerId == userId { return "owner" }
+        return albumUsers?.first { $0.user.id == userId }?.role
+    }
 }
 
 struct CreateAlbumRequest: Codable, Sendable {
@@ -1418,6 +1451,21 @@ struct StackDTO: Codable, Sendable, Equatable, Identifiable {
     let id: String
     let primaryAssetId: String
     let assets: [AssetResponseDTO]
+}
+
+struct CreateStackRequest: Codable, Sendable {
+    let assetIds: [String]
+}
+
+struct AssetCopyRequest: Codable, Sendable {
+    let sourceId: String
+    let targetId: String
+    let sharedLinks: Bool
+    let favorite: Bool
+    var albums = true
+    var sidecar = true
+    /// Stacks are made separately, so the new file can be the cover.
+    var stack = false
 }
 
 struct DuplicateGroupDTO: Codable, Sendable, Equatable, Identifiable {

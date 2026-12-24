@@ -3,7 +3,7 @@ import Foundation
 enum ImmichAPIError: LocalizedError, Sendable {
     case invalidServerURL(String)
     case missingCredentials
-    case unreachable(String)
+    case unreachable(String, URLError.Code? = nil)
     case invalidResponse
     case unauthorized(String)
     case forbidden(String)
@@ -17,7 +17,7 @@ enum ImmichAPIError: LocalizedError, Sendable {
             return "Invalid server address: \(raw)"
         case .missingCredentials:
             return "Not signed in to an Immich server."
-        case .unreachable(let msg):
+        case .unreachable(let msg, _):
             return "Could not reach server: \(msg)"
         case .invalidResponse:
             return "The server returned an unexpected response."
@@ -59,6 +59,29 @@ final class UploadProgressRegistry: @unchecked Sendable {
     }
 }
 
+/// Hands the running `URLSessionTask` to a cancellation handler, which may fire before the task exists.
+private final class UploadTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionTask?
+    private var isCancelled = false
+
+    func set(_ newTask: URLSessionTask) {
+        lock.lock()
+        task = newTask
+        let cancelNow = isCancelled
+        lock.unlock()
+        if cancelNow { newTask.cancel() }
+    }
+
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        let running = task
+        lock.unlock()
+        running?.cancel()
+    }
+}
+
 final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, Sendable {
     let registry = UploadProgressRegistry()
 
@@ -88,11 +111,15 @@ actor ImmichAPIClient {
     private let encoder: JSONEncoder
     private var credentials: StoredCredentials?
 
-    init(credentials: StoredCredentials? = nil) {
+    /// `protocolClasses` lets the self-test answer requests itself instead of a server.
+    init(credentials: StoredCredentials? = nil, protocolClasses: [AnyClass]? = nil) {
         let config = URLSessionConfiguration.default
+        if let protocolClasses { config.protocolClasses = protocolClasses }
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 600
+        // Caps a whole transfer, however well it is going, so keep it far above any real upload or download.
+        // Stalled transfers are caught by each request's own timeout.
+        config.timeoutIntervalForResource = 7 * 24 * 3600
         config.httpMaximumConnectionsPerHost = 12
         let delegate = UploadProgressDelegate()
         self.uploadDelegate = delegate
@@ -190,7 +217,7 @@ actor ImmichAPIClient {
     }
 
     func thumbnailURL(assetId: String, size: String = "thumbnail", cacheKey: String? = nil) throws -> URL {
-        var query = [URLQueryItem(name: "size", value: size)]
+        var query = [URLQueryItem(name: "size", value: size), URLQueryItem(name: "edited", value: "true")]
         if let cacheKey, !cacheKey.isEmpty {
             query.append(URLQueryItem(name: "c", value: cacheKey))
         }
@@ -293,7 +320,7 @@ actor ImmichAPIClient {
                     try await Task.sleep(for: .seconds(backoff))
                     continue
                 }
-                throw ImmichAPIError.unreachable(urlError.localizedDescription)
+                throw ImmichAPIError.unreachable(urlError.localizedDescription, urlError.code)
             }
         }
     }
@@ -425,6 +452,10 @@ actor ImmichAPIClient {
         try await requestJSON(ServerStorageDTO.self, path: "server/storage", retries: 1)
     }
 
+    func fetchAuthStatus() async throws -> AuthStatusDTO {
+        try await requestJSON(AuthStatusDTO.self, path: "auth/status")
+    }
+
     func unlockSession(pinCode: String) async throws {
         let body = try encoder.encode(SessionUnlockRequest(pinCode: pinCode, password: nil))
         try await requestVoid(path: "auth/session/unlock", method: "POST", body: body, retries: 0)
@@ -436,7 +467,7 @@ actor ImmichAPIClient {
 
     // MARK: - Sync v2 Stream
 
-    func syncStream(types: [String] = SyncStreamRequest.defaultTypes, reset: Bool = false) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+    func syncStream(types: [String] = SyncStreamRequest.modernTypes, reset: Bool = false) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
         let body = try encoder.encode(SyncStreamRequest(types: types, reset: reset ? true : nil))
         var req = try makeRequest(path: "sync/stream", method: "POST", body: body, timeout: 120)
         req.setValue("application/jsonlines+json, application/x-ndjson, application/json", forHTTPHeaderField: "Accept")
@@ -559,8 +590,9 @@ actor ImmichAPIClient {
         try await requestVoid(path: "assets", method: "DELETE", body: body, retries: 1)
     }
 
+    /// Previews show crops and turns made in Immich.
     func fetchThumbnailData(assetId: String, size: String = "thumbnail", cacheKey: String? = nil) async throws -> Data {
-        var query = [URLQueryItem(name: "size", value: size)]
+        var query = [URLQueryItem(name: "size", value: size), URLQueryItem(name: "edited", value: "true")]
         if let cacheKey, !cacheKey.isEmpty {
             query.append(URLQueryItem(name: "c", value: cacheKey))
         }
@@ -570,47 +602,104 @@ actor ImmichAPIClient {
         return data
     }
 
-    func fetchOriginalData(assetId: String) async throws -> Data {
-        var req = try makeRequest(path: "assets/\(assetId)/original", timeout: 180)
+    /// The untouched original file, or with `edited` the version with Immich's own crop and turn applied.
+    func fetchOriginalData(assetId: String, edited: Bool = false) async throws -> Data {
+        let query = edited ? [URLQueryItem(name: "edited", value: "true")] : []
+        var req = try makeRequest(path: "assets/\(assetId)/original", queryItems: query, timeout: 180)
         req.setValue("*/*", forHTTPHeaderField: "Accept")
         let (data, _) = try await performRaw(req, retries: 1)
         return data
     }
 
-    func downloadOriginalToFile(assetId: String, destinationURL: URL) async throws -> URL {
-        var req = try makeRequest(path: "assets/\(assetId)/original", timeout: 600)
+    /// Returns where the file was saved. An edited version can be another format than the original,
+    /// so with `edited` the file name's extension follows what the server sent.
+    func downloadOriginalToFile(
+        assetId: String, destinationURL: URL, edited: Bool = false, probe: DownloadProbe? = nil
+    ) async throws -> URL {
+        let query = edited ? [URLQueryItem(name: "edited", value: "true")] : []
+        var req = try makeRequest(path: "assets/\(assetId)/original", queryItems: query, timeout: 600)
         req.setValue("*/*", forHTTPHeaderField: "Accept")
-        let (tempURL, response) = try await session.download(for: req)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw ImmichAPIError.invalidResponse
+        let (tempURL, http) = try await download(req, probe: probe)
+        var destinationURL = destinationURL
+        if edited, let sent = http.suggestedFilename.map({ ($0 as NSString).pathExtension }), !sent.isEmpty,
+           sent.lowercased() != destinationURL.pathExtension.lowercased() {
+            destinationURL = destinationURL.deletingPathExtension().appendingPathExtension(sent)
         }
-        let fm = FileManager.default
-        if fm.fileExists(atPath: destinationURL.path) {
-            try fm.removeItem(at: destinationURL)
-        }
-        try fm.moveItem(at: tempURL, to: destinationURL)
+        try Self.move(tempURL, to: destinationURL)
         return destinationURL
     }
 
-    func downloadArchive(assetIds: [String], destinationURL: URL) async throws -> URL {
+    /// Downloads to a temporary file. If the server refuses, the error says why.
+    private func download(_ request: URLRequest, probe: DownloadProbe?) async throws -> (URL, HTTPURLResponse) {
+        let (tempURL, response) = try await session.download(for: request, delegate: probe)
+        guard let http = response as? HTTPURLResponse else { throw ImmichAPIError.invalidResponse }
+        guard (200...299).contains(http.statusCode) else {
+            let answer = try? FileHandle(forReadingFrom: tempURL).read(upToCount: 4096)
+            try? FileManager.default.removeItem(at: tempURL)
+            let message = Self.extractErrorMessage(from: answer ?? Data())
+            switch http.statusCode {
+            case 401: throw ImmichAPIError.unauthorized(message)
+            case 403: throw ImmichAPIError.forbidden(message)
+            case 404: throw ImmichAPIError.notFound(message)
+            default: throw ImmichAPIError.httpError(statusCode: http.statusCode, message: message)
+            }
+        }
+        return (tempURL, http)
+    }
+
+    private static func move(_ tempURL: URL, to destinationURL: URL) throws {
+        let fm = FileManager.default
+        do {
+            if fm.fileExists(atPath: destinationURL.path) {
+                try fm.removeItem(at: destinationURL)
+            }
+            try fm.moveItem(at: tempURL, to: destinationURL)
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            throw error
+        }
+    }
+
+    func downloadArchive(assetIds: [String], destinationURL: URL, probe: DownloadProbe? = nil) async throws -> URL {
         let body = try encoder.encode(DownloadArchiveRequest(assetIds: assetIds))
         var req = try makeRequest(path: "download/archive", method: "POST", body: body, timeout: 600)
         req.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
-        let (tempURL, response) = try await session.download(for: req)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw ImmichAPIError.invalidResponse
-        }
-        let fm = FileManager.default
-        if fm.fileExists(atPath: destinationURL.path) {
-            try fm.removeItem(at: destinationURL)
-        }
-        try fm.moveItem(at: tempURL, to: destinationURL)
+        let (tempURL, _) = try await download(req, probe: probe)
+        try Self.move(tempURL, to: destinationURL)
         return destinationURL
     }
 
     func fetchDownloadInfo(assetIds: [String]) async throws -> DownloadInfoResponse {
         let body = try encoder.encode(DownloadInfoRequest(assetIds: assetIds))
         return try await requestJSON(DownloadInfoResponse.self, path: "download/info", method: "POST", body: body)
+    }
+
+    // MARK: - Edits
+
+    /// Immich's own crop and turn for a photo. Empty when there is none, or the server is too old to have any.
+    func fetchAssetEdits(id: String) async throws -> [AssetEditDTO] {
+        do {
+            return try await requestJSON(AssetEditsDTO.self, path: "assets/\(id)/edits").edits
+        } catch ImmichAPIError.notFound, ImmichAPIError.forbidden {
+            return []
+        }
+    }
+
+    func setAssetEdits(id: String, edits: [AssetEditDTO]) async throws {
+        try await requestVoid(path: "assets/\(id)/edits", method: "PUT", body: try encoder.encode(AssetEditsDTO(edits: edits)))
+    }
+
+    func removeAssetEdits(id: String) async throws {
+        try await requestVoid(path: "assets/\(id)/edits", method: "DELETE")
+    }
+
+    /// Puts a new file in the same albums as another one, with its sidecar file.
+    func copyAssetDetails(from sourceId: String, to targetId: String, includingFavoriteAndLinks: Bool) async throws {
+        let body = try encoder.encode(AssetCopyRequest(
+            sourceId: sourceId, targetId: targetId,
+            sharedLinks: includingFavoriteAndLinks, favorite: includingFavoriteAndLinks
+        ))
+        try await requestVoid(path: "assets/copy", method: "PUT", body: body)
     }
 
     // MARK: - Uploads
@@ -645,11 +734,16 @@ actor ImmichAPIClient {
         }
 
         let delegate = self.uploadDelegate
+        let taskBox = UploadTaskBox()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let task = self.session.uploadTask(with: request, fromFile: fileURL) { data, response, error in
                     if let error {
-                        continuation.resume(throwing: error)
+                        if (error as? URLError)?.code == .cancelled {
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            continuation.resume(throwing: error)
+                        }
                         return
                     }
                     guard let http = response as? HTTPURLResponse else {
@@ -669,9 +763,10 @@ actor ImmichAPIClient {
                 }
                 delegate.registry.register(taskIdentifier: task.taskIdentifier, handler: onProgress)
                 task.resume()
+                taskBox.set(task)
             }
         } onCancel: {
-            // Task cancellation handled by caller cleanup & task tracking.
+            taskBox.cancel()
         }
     }
 
@@ -722,10 +817,21 @@ actor ImmichAPIClient {
 
     /// Immich v3 note: `GET /albums/{id}` omits embedded `assets`; fetch via timeline buckets.
     func fetchAlbumAssets(albumId: String) async throws -> [AssetResponseDTO] {
-        let buckets = try await fetchTimelineBuckets(size: "MONTH", albumId: albumId)
+        try await fetchAssets(albumId: albumId)
+    }
+
+    /// Everything in an album, of a person, with a tag or in one place such as the Locked Folder.
+    func fetchAssets(
+        albumId: String? = nil, personId: String? = nil, tagId: String? = nil, visibility: String? = nil
+    ) async throws -> [AssetResponseDTO] {
+        let buckets = try await fetchTimelineBuckets(
+            size: "MONTH", albumId: albumId, personId: personId, tagId: tagId, visibility: visibility
+        )
         var all: [AssetResponseDTO] = []
         for bucket in buckets {
-            let payload = try await fetchTimelineBucket(timeBucket: bucket.timeBucket, size: "MONTH", albumId: albumId)
+            let payload = try await fetchTimelineBucket(
+                timeBucket: bucket.timeBucket, size: "MONTH", albumId: albumId, personId: personId, tagId: tagId, visibility: visibility
+            )
             all.append(contentsOf: payload.normalizedAssets(timeBucket: bucket.timeBucket))
         }
         return all
@@ -825,6 +931,10 @@ actor ImmichAPIClient {
         return try await requestJSON(TagDTO.self, path: "tags", method: "POST", body: body)
     }
 
+    func deleteTag(id: String) async throws {
+        try await requestVoid(path: "tags/\(id)", method: "DELETE")
+    }
+
     func tagAssets(tagId: String, assetIds: [String]) async throws {
         let body = try encoder.encode(BulkAssetIdsRequest(ids: assetIds))
         try await requestVoid(path: "tags/\(tagId)/assets", method: "PUT", body: body)
@@ -839,6 +949,15 @@ actor ImmichAPIClient {
         try await requestJSON([StackDTO].self, path: "stacks")
     }
 
+    func fetchStack(id: String) async throws -> StackDTO {
+        try await requestJSON(StackDTO.self, path: "stacks/\(id)")
+    }
+
+    /// The first asset becomes the cover.
+    func createStack(assetIds: [String]) async throws {
+        try await requestVoid(path: "stacks", method: "POST", body: try encoder.encode(CreateStackRequest(assetIds: assetIds)))
+    }
+
     func fetchDuplicates() async throws -> [DuplicateGroupDTO] {
         try await requestJSON([DuplicateGroupDTO].self, path: "duplicates")
     }
@@ -848,12 +967,6 @@ actor ImmichAPIClient {
     }
 
     func fetchLockedAssets() async throws -> [AssetResponseDTO] {
-        let buckets = try await fetchTimelineBuckets(size: "MONTH", visibility: "locked")
-        var all: [AssetResponseDTO] = []
-        for bucket in buckets {
-            let payload = try await fetchTimelineBucket(timeBucket: bucket.timeBucket, size: "MONTH", visibility: "locked")
-            all.append(contentsOf: payload.normalizedAssets(timeBucket: bucket.timeBucket))
-        }
-        return all
+        try await fetchAssets(visibility: "locked")
     }
 }

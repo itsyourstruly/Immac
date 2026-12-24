@@ -75,7 +75,8 @@ final class ScrollerlessScrollView: NSScrollView {
 
 final class PhotoGridHostView: NSView {
     var onLayout: (() -> Void)?
-    override var isFlipped: Bool { true }
+    /// When several photos are dragged, AppKit reads this from several threads at once.
+    nonisolated override var isFlipped: Bool { true }
 
     override func layout() {
         super.layout()
@@ -411,7 +412,8 @@ final class PhotoTileView: NSView {
             }
         }
 
-        if animated {
+        // A photo that just scrolled in and was never laid out would grow from nothing
+        if animated && !visualContainerView.frame.isEmpty {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.22
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -507,6 +509,26 @@ final class PhotoGridItem: NSCollectionViewItem {
         isSingleSelectMode = isSingleSelect
         let effectiveSelected = selectedOverride ?? isSelected
         tileView.applySelectionInsideActiveAnimation(selected: effectiveSelected, singleSelectZoom: isSingleSelect)
+    }
+
+    /// The thumbnail, or its blurred placeholder while that is loading.
+    var shownImage: CGImage? {
+        switch tileView.mediaLayer.contents {
+        case let image as NSImage: image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        case let contents? where CFGetTypeID(contents as CFTypeRef) == CGImage.typeID: (contents as! CGImage)
+        default: nil
+        }
+    }
+
+    var showsHeart: Bool { !tileView.favoriteBadge.isHidden }
+
+    var isDimmed: Bool { tileView.mediaLayer.opacity < 1 }
+
+    func setDimmed(_ isDimmed: Bool, animated: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(!animated)
+        tileView.mediaLayer.opacity = isDimmed ? 0.5 : 1
+        CATransaction.commit()
     }
 
     func setHeroHidden(_ hidden: Bool) {
@@ -692,39 +714,212 @@ final class ImmichCollectionView: NSCollectionView {
     var onDoubleClickItem: ((IndexPath) -> Void)?
     var onToggleDeselectItem: ((IndexPath) -> Void)?
     var contextMenuProvider: (([IndexPath]) -> NSMenu?)?
+    /// A click on an item with Shift or Command held.
+    var onModifiedClick: ((IndexPath, NSEvent.ModifierFlags) -> Void)?
+    /// A drag with Shift or Command held: the area so far, and whether the button was released.
+    var onSelectArea: ((NSRect, NSEvent.ModifierFlags, Bool) -> Void)?
+    var onSelectOnly: ((IndexPath) -> Void)?
+    var onToggleStack: ((String) -> Void)?
+
+    /// The stack last opened or closed from its badge, and where the pointer was. Toggling moves
+    /// the photos, so while the pointer stays put, clicks there keep toggling the same stack
+    /// instead of landing on whatever slid under it.
+    private var stackToggle: (stackId: String, location: CGPoint)?
+    private var stackToggleTracking: NSTrackingArea?
+    /// The item pressed while several were selected, and where. It becomes the only one selected
+    /// when the button is released, not before, so several can still be dragged out together.
+    private var pressedAmongSeveral: (indexPath: IndexPath, location: CGPoint)?
+    /// The only selected item, pressed again, and where. It is deselected when the button is
+    /// released without a drag, not before, so it stays selected while it is dragged out.
+    private var pressedOnlySelected: (indexPath: IndexPath, location: CGPoint)?
 
     override var acceptsFirstResponder: Bool { true }
 
+    func stackBadgeClicked(_ stackId: String) {
+        if let window, let type = NSApp.currentEvent?.type, type == .leftMouseUp || type == .leftMouseDown {
+            stackToggle = (stackId, window.mouseLocationOutsideOfEventStream)
+        }
+        onToggleStack?(stackId)
+    }
+
+    private func isAtStackToggle(_ windowPoint: CGPoint) -> Bool {
+        guard let location = stackToggle?.location else { return false }
+        return hypot(windowPoint.x - location.x, windowPoint.y - location.y) <= 4
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        guard hit != nil, stackToggle != nil, let superview else { return hit }
+        return isAtStackToggle(superview.convert(point, to: nil)) ? self : hit
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        guard stackToggleTracking == nil else { return }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        stackToggleTracking = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        if !isAtStackToggle(event.locationInWindow) { stackToggle = nil }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        stackToggle = nil
+        super.scrollWheel(with: event)
+    }
+
     override func mouseDown(with event: NSEvent) {
+        pressedAmongSeveral = nil
+        pressedOnlySelected = nil
+        if let stackId = stackToggle?.stackId, isAtStackToggle(event.locationInWindow) {
+            onToggleStack?(stackId)
+            return
+        }
+        stackToggle = nil
         let point = convert(event.locationInWindow, from: nil)
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if !flags.isDisjoint(with: [.shift, .command]) {
+            trackModifiedClick(from: event, at: point, flags: flags)
+            return
+        }
         if event.clickCount == 2, let indexPath = indexPathForItem(at: point) {
             onDoubleClickItem?(indexPath)
             return
         }
 
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let clickedIndexPath = indexPathForItem(at: point)
         let wasAlreadySolelySelected = (
             event.clickCount == 1 &&
-            !flags.contains(.command) &&
-            !flags.contains(.shift) &&
             clickedIndexPath != nil &&
             selectionIndexPaths.contains(clickedIndexPath!) &&
             selectionIndexPaths.count == 1
         )
+        let hadSeveralSelected = selectionIndexPaths.count > 1
         let startLocation = event.locationInWindow
 
         super.mouseDown(with: event)
         window?.makeFirstResponder(self)
 
-        // If user simply clicked an already-selected item without dragging, toggle-deselect it
         if wasAlreadySolelySelected, let ip = clickedIndexPath {
-            let endLocation = window?.mouseLocationOutsideOfEventStream ?? startLocation
-            let dist = hypot(endLocation.x - startLocation.x, endLocation.y - startLocation.y)
-            if dist < 4.0 && selectionIndexPaths.contains(ip) {
-                deselectItems(at: [ip])
-                onToggleDeselectItem?(ip)
+            pressedOnlySelected = (ip, startLocation)
+        } else if hadSeveralSelected, let ip = clickedIndexPath {
+            pressedAmongSeveral = (ip, startLocation)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if let start = pressedOnlySelected?.location,
+           hypot(event.locationInWindow.x - start.x, event.locationInWindow.y - start.y) >= 4 {
+            pressedOnlySelected = nil
+        }
+        super.mouseDragged(with: event)
+    }
+
+    /// Several photos gather into a small pile under the pointer. The system adds the count.
+    override func beginDraggingSession(with items: [NSDraggingItem], event: NSEvent, source: any NSDraggingSource) -> NSDraggingSession {
+        guard items.count > 1 else { return super.beginDraggingSession(with: items, event: event, source: source) }
+        SharingHelper.prepareToDragTogether(items)
+        let pointer = convert(event.locationInWindow, from: nil)
+        func distance(_ index: Int) -> CGFloat {
+            let frame = items[index].draggingFrame
+            return frame.contains(pointer) ? -1 : hypot(frame.midX - pointer.x, frame.midY - pointer.y)
+        }
+        let shown = items.indices
+            .filter { items[$0].draggingFrame.intersects(visibleRect) }
+            .sorted { distance($0) < distance($1) }
+            .prefix(DragCard.limit)
+        let photos = visibleItems().compactMap { $0 as? PhotoGridItem }
+        let cards = Dictionary(uniqueKeysWithValues: shown.compactMap { index -> (Int, DragCard)? in
+            let frame = items[index].draggingFrame
+            // Not by point, since the dragged photos are already hidden here
+            guard let photo = photos.first(where: { $0.view.frame.contains(NSPoint(x: frame.midX, y: frame.midY)) }),
+                  let card = DragCard(photo.shownImage, tile: frame, pointer: pointer) else { return nil }
+            return (index, card)
+        })
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        for (index, item) in items.enumerated() {
+            if let card = cards[index] {
+                card.show(in: item, frame: reduceMotion ? card.piled : card.tile)
+            } else {
+                item.imageComponentsProvider = nil
             }
+        }
+
+        let session = super.beginDraggingSession(with: items, event: event, source: source)
+        session.draggingFormation = .pile
+        if let pressed = shown.first { session.draggingLeaderIndex = pressed }
+        // Let go, they are back in the grid at once instead of flying there
+        session.animatesToStartingPositionsOnCancelOrFail = false
+        if !reduceMotion {
+            // Shrinks the photos while they gather. Done right here, before the drag is under way, they would vanish.
+            DispatchQueue.main.async {
+                session.enumerateDraggingItems(options: [], for: self, classes: [NSPasteboardItem.self], searchOptions: [:]) { item, index, _ in
+                    if let card = cards[index] { card.show(in: item, frame: card.piled) }
+                }
+            }
+        }
+        return session
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        super.mouseUp(with: event)
+        if let (indexPath, start) = pressedOnlySelected {
+            pressedOnlySelected = nil
+            if hypot(event.locationInWindow.x - start.x, event.locationInWindow.y - start.y) < 4,
+               selectionIndexPaths.contains(indexPath) {
+                deselectItems(at: [indexPath])
+                onToggleDeselectItem?(indexPath)
+            }
+        }
+        guard let (indexPath, start) = pressedAmongSeveral else { return }
+        pressedAmongSeveral = nil
+        if hypot(event.locationInWindow.x - start.x, event.locationInWindow.y - start.y) < 4 { onSelectOnly?(indexPath) }
+    }
+
+    /// Follows the mouse until it is released. Moving it selects everything the drawn rectangle touches,
+    /// also when the drag starts on a photo.
+    private func trackModifiedClick(from event: NSEvent, at start: NSPoint, flags: NSEvent.ModifierFlags) {
+        guard let window else { return }
+        window.makeFirstResponder(self)
+        let clicked = indexPathForItem(at: start)
+        var marquee: NSView?
+        var lastDrag = event
+        defer {
+            NSEvent.stopPeriodicEvents()
+            marquee?.removeFromSuperview()
+        }
+
+        func area() -> NSRect {
+            let point = convert(lastDrag.locationInWindow, from: nil)
+            return NSRect(x: min(start.x, point.x), y: min(start.y, point.y), width: abs(point.x - start.x), height: abs(point.y - start.y))
+        }
+        while let next = window.nextEvent(
+            matching: [.leftMouseDragged, .leftMouseUp, .periodic], until: .distantFuture, inMode: .eventTracking, dequeue: true
+        ) {
+            if next.type == .leftMouseUp { break }
+            if next.type == .leftMouseDragged { lastDrag = next }
+            if marquee == nil {
+                let travel = hypot(lastDrag.locationInWindow.x - event.locationInWindow.x, lastDrag.locationInWindow.y - event.locationInWindow.y)
+                guard travel >= 4 else { continue }
+                let view = MarqueeView(frame: .zero)
+                addSubview(view)
+                marquee = view
+                // Keeps scrolling while the pointer rests past the top or bottom edge
+                NSEvent.startPeriodicEvents(afterDelay: 0.05, withPeriod: 0.02)
+            }
+            let didScroll = autoscroll(with: lastDrag)
+            guard next.type == .leftMouseDragged || didScroll else { continue }
+            let selected = area()
+            marquee?.frame = selected
+            onSelectArea?(selected, flags, false)
+        }
+        if marquee != nil {
+            onSelectArea?(area(), flags, true)
+        } else if let clicked {
+            onModifiedClick?(clicked, flags)
         }
     }
 
@@ -741,6 +936,7 @@ final class ImmichCollectionView: NSCollectionView {
     }
 
     override func keyDown(with event: NSEvent) {
+        stackToggle = nil
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
@@ -767,6 +963,74 @@ final class ImmichCollectionView: NSCollectionView {
     }
 }
 
+/// One photo in the pile that is dragged when several are selected.
+struct DragCard: Sendable {
+    /// More would only be hidden behind these.
+    static let limit = 6
+    private static let maxSide: CGFloat = 112
+
+    let image: CGImage
+    /// Where the photo is in the grid.
+    let tile: NSRect
+    /// Its smaller size in the pile, around the pointer.
+    let piled: NSRect
+
+    @MainActor
+    init?(_ photo: CGImage?, tile: NSRect, pointer: NSPoint) {
+        guard let photo, tile.width > 0, tile.height > 0 else { return nil }
+        self.tile = tile
+        let shrink = min(1, Self.maxSide / max(tile.width, tile.height))
+        let size = NSSize(width: tile.width * shrink, height: tile.height * shrink)
+        piled = NSRect(x: pointer.x - size.width / 2, y: pointer.y - size.height / 2, width: size.width, height: size.height)
+
+        // Drawn at twice the pile's size, which also looks fine during the short way from a larger tile
+        let pixels = NSSize(width: (size.width * 2).rounded(), height: (size.height * 2).rounded())
+        guard let context = CGContext(
+            data: nil, width: Int(pixels.width), height: Int(pixels.height), bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.displayP3)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .high
+        context.addPath(CGPath(roundedRect: CGRect(origin: .zero, size: pixels), cornerWidth: 16, cornerHeight: 16, transform: nil))
+        context.clip()
+        let fill = max(pixels.width / CGFloat(photo.width), pixels.height / CGFloat(photo.height))
+        let drawn = CGSize(width: CGFloat(photo.width) * fill, height: CGFloat(photo.height) * fill)
+        context.draw(photo, in: CGRect(
+            x: (pixels.width - drawn.width) / 2, y: (pixels.height - drawn.height) / 2, width: drawn.width, height: drawn.height
+        ))
+        guard let image = context.makeImage() else { return nil }
+        self.image = image
+    }
+
+    /// AppKit may ask for the picture from any thread.
+    nonisolated func show(in item: NSDraggingItem, frame: NSRect) {
+        let image = image
+        item.draggingFrame = frame
+        item.imageComponentsProvider = {
+            let component = NSDraggingImageComponent(key: .icon)
+            component.contents = image
+            component.frame = NSRect(origin: .zero, size: frame.size)
+            return [component]
+        }
+    }
+}
+
+/// The rectangle drawn while dragging over photos to select them.
+private final class MarqueeView: NSView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.zPosition = 1000
+        layer?.borderWidth = 1
+        layer?.cornerRadius = 2
+        layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.8).cgColor
+        layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.15).cgColor
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 // MARK: - SwiftUI NSViewRepresentable Wrapper
 
 struct PhotoGridCollectionView: NSViewRepresentable {
@@ -784,7 +1048,7 @@ struct PhotoGridCollectionView: NSViewRepresentable {
     let isTrashMode: Bool
     let onOpenAsset: (AssetRecord, CGRect?) -> Void
     let onToggleStack: (String) -> Void
-    let onToggleFavorite: ([String]) -> Void
+    let onToggleFavorite: ([AssetRecord]) -> Void
     let onDeleteOrTrash: ([String]) -> Void
     let onRestore: ([String]) -> Void
     let onCopyAssets: ([AssetRecord]) -> Void
@@ -795,6 +1059,10 @@ struct PhotoGridCollectionView: NSViewRepresentable {
     let onScrollChanged: (CGFloat, CGFloat, CGFloat, Bool) -> Void
     let onLayoutUpdated: (JustifiedGridLayoutResult) -> Void
     var dragExportProvider: (@MainActor (AssetRecord) -> NSFilePromiseProvider?)?
+    /// Set only inside an album the user can edit; adds "Set as Album Cover" to the context menu.
+    var onSetAlbumCover: ((String) -> Void)? = nil
+    /// Adds the "Move to" submenu when set.
+    var onMoveTo: ((AssetDestination, [String]) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -838,8 +1106,20 @@ struct PhotoGridCollectionView: NSViewRepresentable {
                 coord?.syncSelectionAfterToggle(cv)
             }
         }
+        collectionView.onModifiedClick = { [weak coord] indexPath, flags in
+            coord?.selectWithModifiers(indexPath, flags: flags)
+        }
+        collectionView.onSelectArea = { [weak coord] area, flags, isFinished in
+            coord?.selectArea(area, flags: flags, isFinished: isFinished)
+        }
+        collectionView.onSelectOnly = { [weak coord] indexPath in
+            coord?.selectOnly(indexPath)
+        }
         collectionView.onOpenSelection = { [weak coord] in
             coord?.openFirstSelected()
+        }
+        collectionView.onToggleStack = { [weak coord] stackId in
+            coord?.parent.onToggleStack(stackId)
         }
         collectionView.onToggleFavorite = { [weak coord] in
             coord?.triggerFavoriteSelected()
@@ -914,6 +1194,9 @@ struct PhotoGridCollectionView: NSViewRepresentable {
         private var lastSelectedIds: Set<String> = []
         private var hiddenHeroAssetId: String?
         private var isUpdatingSelection = false
+        private var gridSelection = GridSelection()
+        /// The selection before the drag that is selecting an area.
+        private var areaBase: Set<String>?
         private var scrollIdleTask: Task<Void, Never>?
         private var resizeMetricsTask: Task<Void, Never>?
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
@@ -968,6 +1251,12 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             }
             bridge.hiddenAssetProvider = { [weak self] assetId in
                 self?.setHiddenHeroAsset(assetId)
+            }
+            bridge.dimmedAssetsProvider = { [weak self, weak bridge] in
+                guard let self, let bridge, let collectionView else { return }
+                for case let item as PhotoGridItem in collectionView.visibleItems() {
+                    item.setDimmed(item.assetId.map(bridge.dimmedAssetIds.contains) ?? false, animated: true)
+                }
             }
             bridge.suppressMomentumProvider = { [weak self] in
                 self?.scrollView?.suppressCurrentMomentumTail()
@@ -1033,7 +1322,7 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             let width = scrollView?.contentSize.width ?? hostView?.bounds.width ?? 0
             guard width > 40 else { return }
 
-            // Fast O(1) signature check (avoids hashing thousands of assets on every SwiftUI updateNSView tick)
+            // Quick signature check, so SwiftUI updates that change nothing here don't reload the grid
             var hasher = Hasher()
             hasher.combine(parent.assets.count)
             if let first = parent.assets.first {
@@ -1062,11 +1351,17 @@ struct PhotoGridCollectionView: NSViewRepresentable {
                 hasher.combine(a.height)
                 idx += step
             }
+            // Hearts change one at a time and a photo can take another's place, so the samples above would miss most of that
+            for idx in parent.assets.indices {
+                hasher.combine(parent.assets[idx].id)
+                if parent.assets[idx].isFavorite { hasher.combine(idx) }
+            }
             let assetsSig = hasher.finalize()
 
             var stackHasher = Hasher()
             stackHasher.combine(parent.expandedStackIds.count)
             for id in parent.expandedStackIds.sorted() { stackHasher.combine(id) }
+            stackHasher.combine(parent.stackCounts)
             let stackSig = stackHasher.finalize()
 
             let dataChanged = assetsSig != lastAssetsSignature
@@ -1316,7 +1611,7 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             let selectedMonths = selectedMonthKeys()
             photoItem.isDimmedInMonth = selectedMonths.contains(asset.monthKey) && !parent.selectedAssetIds.contains(asset.id)
             photoItem.onStackToggle = { [weak self] stackId in
-                self?.parent.onToggleStack(stackId)
+                self?.collectionView?.stackBadgeClicked(stackId)
             }
             photoItem.configure(
                 asset: asset,
@@ -1327,6 +1622,7 @@ struct PhotoGridCollectionView: NSViewRepresentable {
                 targetPixelSize: min(bucketedSize, 900)
             )
             photoItem.setHeroHidden(hiddenHeroAssetId != nil && hiddenHeroAssetId == asset.id)
+            photoItem.setDimmed(parent.bridge.dimmedAssetIds.contains(asset.id), animated: false)
             return photoItem
         }
 
@@ -1387,10 +1683,65 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             pushSelectionToSwiftUI(collectionView)
         }
 
-        private func pushSelectionToSwiftUI(_ collectionView: NSCollectionView) {
+        // MARK: Selecting with Shift and Command
+
+        func selectWithModifiers(_ indexPath: IndexPath, flags: NSEvent.ModifierFlags) {
+            guard let id = currentLayout.asset(at: indexPath)?.id else { return }
+            let selected = parent.selectedAssetIds
+            setSelection(
+                flags.contains(.shift)
+                    ? gridSelection.extend(
+                        to: id, in: selected, items: currentLayout.sections.flatMap(\.items), sameTypeOnly: flags.contains(.command)
+                    )
+                    : gridSelection.toggle(id, in: selected)
+            )
+        }
+
+        func selectOnly(_ indexPath: IndexPath) {
+            guard let id = currentLayout.asset(at: indexPath)?.id, parent.selectedAssetIds != [id] else { return }
+            setSelection([id])
+        }
+
+        /// Shift adds what the area touches, Command switches it on or off, and both together add
+        /// only the type of the first selected item. Photos make room for the new selection once
+        /// the drag is over, so they don't move away under the pointer.
+        func selectArea(_ area: NSRect, flags: NSEvent.ModifierFlags, isFinished: Bool) {
+            guard let layout else { return }
+            let base = areaBase ?? parent.selectedAssetIds
+            areaBase = isFinished ? nil : base
+            var touched = layout.layoutAttributesForElements(in: area)
+                .filter { $0.representedElementCategory == .item && $0.frame.intersects(area) }
+                .compactMap { $0.indexPath.flatMap { currentLayout.asset(at: $0) } }
+            if flags.isSuperset(of: [.shift, .command]) {
+                let first = currentLayout.sections.lazy.flatMap(\.items).first { base.contains($0.id) } ?? touched.first
+                touched.removeAll { $0.isVideo != first?.isVideo }
+            }
+            let ids = Set(touched.map(\.id))
+            let selected = flags.contains(.shift) ? base.union(ids) : base.symmetricDifference(ids)
+            if isFinished {
+                setSelection(selected, previousCount: base.count)
+            } else if selected != parent.selectedAssetIds {
+                setSelection(selected, movesPhotos: false)
+            }
+        }
+
+        private func setSelection(_ ids: Set<String>, previousCount: Int? = nil, movesPhotos: Bool = true) {
+            guard let collectionView else { return }
+            let indexPaths = Set(ids.compactMap { currentLayout.assetIndexPaths[$0] })
+            // Photos prepared outside the visible area may still expect to be the only one selected
+            for indexPath in indexPaths {
+                (collectionView.item(at: indexPath) as? PhotoGridItem)?.isSingleSelectMode = ids.count <= 1
+            }
+            isUpdatingSelection = true
+            collectionView.selectionIndexPaths = indexPaths
+            isUpdatingSelection = false
+            pushSelectionToSwiftUI(collectionView, previousCount: previousCount, movesPhotos: movesPhotos)
+        }
+
+        private func pushSelectionToSwiftUI(_ collectionView: NSCollectionView, previousCount: Int? = nil, movesPhotos: Bool = true) {
             guard !isUpdatingSelection else { return }
             isUpdatingSelection = true
-            let prevCount = lastSelectedIds.count
+            let prevCount = max(previousCount ?? 0, lastSelectedIds.count)
             let ids = Set(collectionView.selectionIndexPaths.compactMap { currentLayout.asset(at: $0)?.id })
             parent.selectedAssetIds = ids
             lastSelectedIds = ids
@@ -1399,7 +1750,7 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             let isMulti = ids.count > 1
             let wasMulti = prevCount > 1
 
-            if isMulti || wasMulti {
+            if movesPhotos, isMulti || wasMulti {
                 let width = scrollView?.contentSize.width ?? lastWidth
                 if width > 40 {
                     recomputeLayout(
@@ -1447,8 +1798,8 @@ struct PhotoGridCollectionView: NSViewRepresentable {
         }
 
         func triggerFavoriteSelected() {
-            let ids = Array(parent.selectedAssetIds)
-            if !ids.isEmpty { parent.onToggleFavorite(ids) }
+            let assets = selectedAssets()
+            if !assets.isEmpty { parent.onToggleFavorite(assets) }
         }
 
         func triggerDeleteSelected() {
@@ -1508,7 +1859,7 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             let favItem = NSMenuItem(title: allFav ? "Remove from Favorites" : "Favorite", action: #selector(menuFavorite(_:)), keyEquivalent: "f")
             favItem.keyEquivalentModifierMask = []
             favItem.target = self
-            favItem.representedObject = ids
+            favItem.representedObject = assets
             menu.addItem(favItem)
 
             let copyItem = NSMenuItem(title: assets.count == 1 ? "Copy" : "Copy \(assets.count) Items", action: #selector(menuCopy(_:)), keyEquivalent: "c")
@@ -1529,10 +1880,33 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             albumItem.representedObject = ids
             menu.addItem(albumItem)
 
-            let tagItem = NSMenuItem(title: "Assign Tag…", action: #selector(menuTag(_:)), keyEquivalent: "")
+            if parent.onSetAlbumCover != nil, assets.count == 1, let single = assets.first {
+                let coverItem = NSMenuItem(title: "Set as Album Cover", action: #selector(menuSetAlbumCover(_:)), keyEquivalent: "")
+                coverItem.target = self
+                coverItem.representedObject = single.id
+                menu.addItem(coverItem)
+            }
+
+            let tagItem = NSMenuItem(title: "Tags", action: #selector(menuTag(_:)), keyEquivalent: "")
             tagItem.target = self
             tagItem.representedObject = ids
             menu.addItem(tagItem)
+
+            if parent.onMoveTo != nil {
+                let submenu = NSMenu()
+                for destination in AssetDestination.allCases
+                where !assets.allSatisfy({ $0.visibility.lowercased() == destination.rawValue }) {
+                    let item = NSMenuItem(title: destination.title, action: #selector(menuMoveTo(_:)), keyEquivalent: "")
+                    item.image = NSImage(systemSymbolName: destination.systemImage, accessibilityDescription: nil)
+                    item.target = self
+                    item.identifier = NSUserInterfaceItemIdentifier(destination.rawValue)
+                    item.representedObject = ids
+                    submenu.addItem(item)
+                }
+                let moveItem = NSMenuItem(title: "Move to", action: nil, keyEquivalent: "")
+                moveItem.submenu = submenu
+                menu.addItem(moveItem)
+            }
 
             menu.addItem(.separator())
 
@@ -1550,7 +1924,7 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             if let asset = sender.representedObject as? AssetRecord { parent.onDownloadOriginal(asset) }
         }
         @objc private func menuFavorite(_ sender: NSMenuItem) {
-            if let ids = sender.representedObject as? [String] { parent.onToggleFavorite(ids) }
+            if let assets = sender.representedObject as? [AssetRecord] { parent.onToggleFavorite(assets) }
         }
         @objc private func menuCopy(_ sender: NSMenuItem) {
             if let assets = sender.representedObject as? [AssetRecord] { parent.onCopyAssets(assets) }
@@ -1560,6 +1934,15 @@ struct PhotoGridCollectionView: NSViewRepresentable {
         }
         @objc private func menuAddToAlbum(_ sender: NSMenuItem) {
             if let ids = sender.representedObject as? [String] { parent.onAddToAlbum(ids) }
+        }
+        @objc private func menuSetAlbumCover(_ sender: NSMenuItem) {
+            if let id = sender.representedObject as? String { parent.onSetAlbumCover?(id) }
+        }
+        @objc private func menuMoveTo(_ sender: NSMenuItem) {
+            if let ids = sender.representedObject as? [String],
+               let destination = sender.identifier.flatMap({ AssetDestination(rawValue: $0.rawValue) }) {
+                parent.onMoveTo?(destination, ids)
+            }
         }
         @objc private func menuTag(_ sender: NSMenuItem) {
             if let ids = sender.representedObject as? [String] { parent.onTagAssets(ids) }

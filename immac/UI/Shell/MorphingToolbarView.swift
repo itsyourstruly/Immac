@@ -46,7 +46,7 @@ struct MorphingToolbarView: View {
                 .disabled(!appState.capabilities.canDelete)
 
                 Button {
-                    Task { await appState.toggleFavorite(ids: [asset.id]) }
+                    Task { await appState.toggleFavorite([asset]) }
                 } label: {
                     Image(systemName: asset.isFavorite ? "heart.fill" : "heart")
                         .foregroundStyle(asset.isFavorite ? .red : .primary)

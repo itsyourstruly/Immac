@@ -2,6 +2,7 @@ import SwiftUI
 
 struct TrashSectionView: View {
     @Bindable var appState: AppState
+    private var trashedAssets: [AssetRecord] { appState.current(appState.trashedAssets, in: [.trash]) }
     @State private var confirmEmpty = false
     @State private var scrollY: CGFloat = 0
     @State private var totalHeight: CGFloat = 1
@@ -12,7 +13,7 @@ struct TrashSectionView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("\(appState.trashedAssets.count) item(s) in Trash")
+                Text("\(trashedAssets.count) item(s) in Trash")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -21,13 +22,13 @@ struct TrashSectionView: View {
                         Task { await appState.restoreFromTrash(ids: Array(appState.selectedAssetIds)) }
                     }
                     .buttonStyle(.borderedProminent)
-                } else if !appState.trashedAssets.isEmpty {
+                } else if !trashedAssets.isEmpty {
                     Button("Restore All") {
                         Task { await appState.restoreAllTrash() }
                     }
                     .buttonStyle(.bordered)
                 }
-                if !appState.trashedAssets.isEmpty {
+                if !trashedAssets.isEmpty {
                     Button("Empty Trash", role: .destructive) {
                         confirmEmpty = true
                     }
@@ -40,16 +41,12 @@ struct TrashSectionView: View {
 
             Divider()
 
-            if appState.trashedAssets.isEmpty {
-                ContentUnavailableView(
-                    "Trash is Empty",
-                    systemImage: "trash",
-                    description: Text("Deleted photos and videos appear here before permanent removal.")
-                )
+            if trashedAssets.isEmpty {
+                EmptyPageView("Trash is Empty")
             } else {
                 ZStack {
                     PhotoGridCollectionView(
-                        assets: appState.trashedAssets,
+                        assets: trashedAssets,
                         groupByMonth: false,
                         targetRowHeight: CGFloat(appState.settings.gridRowHeight),
                         matchAspect: appState.settings.matchAspectRatio,
@@ -62,7 +59,7 @@ struct TrashSectionView: View {
                         selectedAssetIds: $appState.selectedAssetIds,
                         isTrashMode: true,
                         onOpenAsset: { asset, rect in
-                            appState.openViewer(assets: appState.trashedAssets, selectedAssetId: asset.id, sourceRect: rect)
+                            appState.openViewer(assets: trashedAssets, selectedAssetId: asset.id, sourceRect: rect)
                         },
                         onToggleStack: { _ in },
                         onToggleFavorite: { _ in },

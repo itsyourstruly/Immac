@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import CoreImage
 import AppKit
 import ImageIO
 import UniformTypeIdentifiers
@@ -18,6 +19,27 @@ enum SelfTestRunner {
             }
         }
 
+        // "--only removal" and the like run one part
+        let arguments = CommandLine.arguments
+        let only = arguments.firstIndex(of: "--only").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
+        if only == nil || only == "core" { await runCore(check: check) }
+        for part in AssetRemovalSelfTest.Part.allCases where only == nil || only == part.rawValue {
+            await AssetRemovalSelfTest.run(part, check: check)
+        }
+
+        if only == nil || only == "transfers" { await TransferSelfTest.run(check: check) }
+
+        if failures.isEmpty {
+            print("ALL SELF-TESTS PASSED")
+            return 0
+        } else {
+            print("SELF-TEST FAILURES: \(failures.count)")
+            return 1
+        }
+    }
+
+    @MainActor
+    private static func runCore(check: (Bool, String) -> Void) async {
         // Phase 1: URL Normalization
         do {
             let u1 = try ImmichAPIClient.normalizeServerURL("photos.example.com/")
@@ -415,7 +437,6 @@ enum SelfTestRunner {
                 fileCreatedAt: Date(timeIntervalSince1970: 1700000000),
                 fileModifiedAt: Date(timeIntervalSince1970: 1700000000),
                 filename: "hello.jpg",
-                durationSeconds: nil,
                 mimeType: "image/jpeg"
             )
             let multipartText = try String(contentsOf: multipartURL, encoding: .utf8)
@@ -425,19 +446,452 @@ enum SelfTestRunner {
                 multipartText.contains("--\(boundary)--"),
                 "Disk-streamed multipart payload contains headers, body, and terminator"
             )
+            check(!multipartText.contains("name=\"duration\""), "Multipart payload leaves video duration to the server")
+
+            // A folder opens but can't be read, which must fail rather than produce an empty upload
+            var unreadableThrew = false
+            do { _ = try StreamingUploadBuilder.computeSHA1Base64(fileURL: tempDBDir) } catch { unreadableThrew = true }
+            check(unreadableThrew, "Hashing an unreadable file throws")
+
+            let (livePartURL, _) = try StreamingUploadBuilder.buildMultipartFile(
+                sourceFileURL: sampleFile, deviceAssetId: "dev-2", deviceId: "immac-test",
+                fileCreatedAt: Date(), fileModifiedAt: Date(), filename: "live.heic", mimeType: "image/heic",
+                extraFields: [(name: "livePhotoVideoId", value: "video-1")]
+            )
+            let livePartText = try String(contentsOf: livePartURL, encoding: .utf8)
+            check(livePartText.contains("name=\"livePhotoVideoId\"\r\n\r\nvideo-1\r\n"), "Live Photo upload links its motion clip")
+            try FileManager.default.removeItem(at: livePartURL)
+
+            let watched = tempDBDir.appendingPathComponent("watched", isDirectory: true)
+            try FileManager.default.createDirectory(at: watched, withIntermediateDirectories: true)
+            let watchedPhoto = watched.appendingPathComponent("a.png")
+            try Data("one".utf8).write(to: watchedPhoto)
+            var watchedRecord = WatchedFolderRecord(folderPath: watched.path)
+            watchedRecord.handled = WatchedFolderRecord.signatures(in: watched)
+            let recordURL = tempDBDir.appendingPathComponent("watched-folder.json")
+            watchedRecord.save(to: recordURL)
+            let reloaded = WatchedFolderRecord.load(for: watched, from: recordURL)
+            check(reloaded == watchedRecord && reloaded?.handled.count == 1, "Watched folder record survives a relaunch")
+            try Data("replaced".utf8).write(to: watchedPhoto)
+            check(WatchedFolderRecord.signatures(in: watched) != reloaded?.handled, "A replaced file in the watched folder counts as new")
+            check(WatchedFolderRecord.load(for: tempDBDir, from: recordURL) == nil, "Another folder has no saved record")
+
+            let renamed = tempDBDir.appendingPathComponent("renamed", isDirectory: true)
+            try FileManager.default.moveItem(at: watched, to: renamed)
+            let followed = WatchedFolderRecord.load(movedTo: renamed, from: recordURL)
+            check(
+                followed?.handled.count == 1 && followed?.handled.keys.first?.hasSuffix("/renamed/a.png") == true,
+                "A renamed watched folder keeps its record"
+            )
+
+            // The bookmark leads nowhere, like that of a deleted folder
+            var missingFolders: Set<UUID> = []
+            let lostFolder = WatchedFolder(id: UUID(), path: watched.path, bookmark: Data())
+            let watcher = WatchedFolders(onNewMediaDetected: { _ in }, onMissingChanged: { missingFolders = $0 }, onMoved: { _, _ in })
+            watcher.update([lostFolder], catchUp: true)
+            check(missingFolders == [lostFolder.id], "A watched folder that is gone is reported as missing")
+            watcher.update([], catchUp: true)
+            check(missingFolders.isEmpty, "Removing a missing watched folder clears it")
+            watcher.stopAll()
+
+            var savedOrder = [SidebarItem(.trash), SidebarItem(.library), SidebarItem(.trash)]
+            savedOrder[1].isEnabled = false
+            let order = SidebarItem.normalized(savedOrder)
+            check(order.count == SidebarItem.defaultOrder.count && order[0].section == .trash && order[1].section == .library && !order[1].isEnabled, "Saved sidebar order keeps its choices and gains missing pages")
+            check(SidebarItem.normalized([]) == SidebarItem.defaultOrder, "Sidebar starts in the default order")
+
+            var beforeUtilities = [SidebarItem(.library), SidebarItem(.tags), SidebarItem(SidebarGroup.explore), SidebarItem(.people)]
+            beforeUtilities[1].isEnabled = false
+            let migrated = SidebarItem.normalized(beforeUtilities)
+            check(
+                migrated.count == SidebarItem.defaultOrder.count && migrated.suffix(3).map(\.id) == ["utilities", "duplicates", "tags"]
+                    && migrated.last?.isEnabled == false,
+                "Orders saved before Utilities gain it, with Duplicates and Tags inside"
+            )
+
+            let area = CGRect(x: 0, y: 0, width: 1440, height: 860)
+            check(DropPopupLayout.edge(near: CGPoint(x: 700, y: 400), in: area) == nil, "Upload popup stays hidden away from screen edges")
+            let edgeCursors = [CGPoint(x: 5, y: 400), CGPoint(x: 1400, y: 300), CGPoint(x: 700, y: 850), CGPoint(x: 700, y: 40), CGPoint(x: 2, y: 2)]
+            check(edgeCursors.allSatisfy { cursor in
+                guard let point = DropPopupLayout.edge(near: cursor, in: area) else { return false }
+                return area.contains(point) && DropPopupLayout.distance(point, cursor) > DropPopupLayout.diameter / 2
+            }, "Upload popup appears beside the cursor at every edge, never under it")
+
+            let middle = CGPoint(x: 700, y: 400)
+            let sides = DropPopupCursorSide.allCases.map { DropPopupLayout.beside(cursor: middle, side: $0, in: area) }
+            check(sides[0].x < 700 && sides[1].x > 700 && sides[2].y > 400 && sides[3].y < 400 && sides[4] == middle,
+                  "Upload popup goes on the chosen side of the cursor")
+            check(DropPopupLayout.beside(cursor: CGPoint(x: 1435, y: 400), side: .right, in: area).x < 1435 - DropPopupLayout.diameter / 2,
+                  "Upload popup switches sides when there is no room")
+
+            // Placing the popup
+            var placed = DropPopupPosition()
+            check(placed.center(display: "A", area: area) == CGPoint(x: 720, y: 430), "The upload popup is placed in the center at first")
+            placed.save(CGPoint(x: 5000, y: -50), display: "A", area: area)
+            let corner = placed.center(display: "A", area: area)
+            let whole = CGRect(x: corner.x - 32, y: corner.y - 32, width: 64, height: 64)
+            check(area.contains(whole) && corner.x > 1380 && corner.y < 60, "A place off the screen is moved inside it")
+            let smaller = CGRect(x: -1000, y: 200, width: 1000, height: 600)
+            let moved = placed.center(display: "A", area: smaller)
+            check(smaller.contains(CGRect(x: moved.x - 32, y: moved.y - 32, width: 64, height: 64)) && moved.x > -60, "The place survives a new resolution")
+            placed.save(CGPoint(x: 300, y: 400), display: "B", area: area)
+            let places = try JSONDecoder().decode(DropPopupPosition.self, from: JSONEncoder().encode(placed))
+            let restoredPlace = places.center(display: "B", area: area)
+            check(
+                places == placed && DropPopupLayout.distance(restoredPlace, CGPoint(x: 300, y: 400)) < 0.01
+                    && places.center(display: "A", area: area) == corner && places.center(display: "gone", area: area) == restoredPlace,
+                "Each display keeps its place, and a new one uses the latest"
+            )
+
+            for _ in 0..<20 {
+                let motion = SyncIcon.Motion.random()
+                let steps = (0..<400).map { motion.drift(at: Double($0) / 20) - motion.drift(at: Double($0 + 1) / 20) }
+                let breaths = (0..<400).map { motion.breath(at: Double($0) / 20) }
+                if !steps.allSatisfy({ $0 > 0 }) || steps.max()! < steps.min()! * 1.5 || breaths.contains(where: { abs($0) > 1 }) {
+                    check(false, "Sync glow varies its speed without turning back (\(motion))")
+                }
+            }
+            check(SyncIcon.Motion.random() != SyncIcon.Motion.random(), "Sync glow moves differently every time")
+
+            let stopTime = Date()
+            let finishing = SyncIcon.Phase.finishing(since: stopTime, from: 100, succeeded: true)
+            let finishAngles = (0...20).map {
+                SyncIcon.angle(in: finishing, at: stopTime.addingTimeInterval(SyncIcon.finishDuration * Double($0) / 20))
+            }
+            let finishSteps = zip(finishAngles.dropFirst(), finishAngles).map { $0 - $1 }
+            check(finishAngles[0] == 100 && abs(finishAngles[20] - 720) < 0.001 && finishSteps.allSatisfy { $0 > 0 }
+                  && finishSteps.max()! > finishSteps[0] * 1.5, "Sync icon speeds up, then stops upright")
+            let beforeArrows = stopTime.addingTimeInterval(SyncIcon.arrowDelay)
+            check(
+                abs(SyncIcon.angle(in: finishing, at: beforeArrows) - (100 + SyncIcon.speed * SyncIcon.arrowDelay)) < 0.001
+                    && SyncIcon.glowBoost(in: finishing, at: beforeArrows) > 60 && SyncIcon.glow(in: finishing, at: beforeArrows).green > 0.5,
+                "The sync glow turns green and speeds up before the arrows do"
+            )
+
+            func batchItem(_ status: UploadItemStatus, _ progress: Double) -> UploadQueueItem {
+                UploadQueueItem(id: UUID(), fileURL: URL(fileURLWithPath: "/a.jpg"), filename: "a.jpg", fileSize: 1, progress: progress, status: status)
+            }
+            let running = UploadBatchProgress([batchItem(.completed, 1), batchItem(.uploading, 0.5)])
+            let ended = UploadBatchProgress([batchItem(.duplicate, 1), batchItem(.failed("x"), 0.2)])
+            check(running.fraction == 0.75 && !running.isFinished, "Upload popup shows combined progress")
+            check(ended.isFinished && ended.hasFailures, "Upload popup reports a failed upload")
+
+            let steps = (0...1000).map { MenuBarIcon.step(for: Double($0) / 1000) }
+            check(
+                steps[0] > 0 && steps[1000] == MenuBarIcon.fillSteps && steps[999] < MenuBarIcon.fillSteps && zip(steps.dropFirst(), steps).allSatisfy { 0...1 ~= $0 - $1 },
+                "The photo fills in small steps and starts visibly"
+            )
+            var item = UploadQueueItem(id: UUID(), fileURL: URL(fileURLWithPath: "/a.jpg"), filename: "a.jpg", fileSize: 1)
+            var failures = UploadFailures()
+            func unseen(_ status: UploadItemStatus, isListOpen: Bool = false) -> Int {
+                item.status = status
+                failures.update([item], isListOpen: isListOpen)
+                return failures.unseen.count
+            }
+            check(
+                unseen(.cancelled) == 0 && unseen(.duplicate) == 0 && unseen(.failed("x")) == 1 && unseen(.failed("x")) == 1
+                    && unseen(.failed("x"), isListOpen: true) == 0 && unseen(.failed("x")) == 0
+                    && unseen(.queued) == 0 && unseen(.failed("x")) == 1 && unseen(.queued) == 0,
+                "A failed upload counts until the list is opened or it is tried again; cancelled and skipped ones never do"
+            )
+            // Drawn away from the main thread, as the system may do
+            let looks = await Task.detached {
+                let looks = (steps[0]...MenuBarIcon.fillSteps).map(MenuBarIcon.Look.filling) + [.idle, .dropTarget, .done, .failed, .disconnected, .missingFolder]
+                return looks.map { Self.pixels(of: MenuBarIcon(look: $0).image()) }
+            }.value
+            let lightAndDark = [MenuBarIcon.Look.filling(9), .done, .failed, .disconnected, .missingFolder].allSatisfy {
+                Self.pixels(of: MenuBarIcon(look: $0).image()) != Self.pixels(of: MenuBarIcon(look: $0, isDark: true).image())
+            }
+            check(Set(looks).count == looks.count && lightAndDark, "Every state of the menu bar icon looks different, and follows a light or dark menu bar")
+            check(MenuBarIcon(look: .idle).image().isTemplate && !MenuBarIcon(look: .done).image().isTemplate, "The idle icon takes the menu bar's own color")
+
+            let storage = StorageSummary.fromQuota(used: 5, total: 10)
+            let restoredStorage = try JSONDecoder().decode(StorageSummary.self, from: JSONEncoder().encode(storage))
+            check(restoredStorage == storage, "Saved storage figures are restored at launch")
+
+            let moveBody = String(decoding: try JSONEncoder().encode(BulkAssetUpdateRequest(ids: ["a"], visibility: AssetDestination.library.rawValue)), as: UTF8.self)
+            check(moveBody.contains("\"visibility\":\"timeline\"") && !moveBody.contains("isFavorite"), "Move to Library sends only the visibility")
+
+            let trashedDuplicate = try JSONDecoder().decode(BulkUploadCheckResponse.self, from: Data(#"{"results":[{"id":"x","action":"reject","reason":"duplicate","assetId":"a1","isTrashed":true},{"id":"y","action":"accept"}]}"#.utf8))
+            check(trashedDuplicate.results[0].isTrashed == true && trashedDuplicate.results[1].isTrashed == nil, "Duplicate check reports trashed copies")
+
+            let v2Album = try JSONDecoder().decode(AlbumDTO.self, from: Data(#"{"id":"al","albumName":"A","ownerId":"me","albumUsers":[{"role":"viewer","user":{"id":"friend","name":"F"}}]}"#.utf8))
+            check(v2Album.role(for: "me") == "owner" && v2Album.role(for: "friend") == "viewer" && v2Album.role(for: "other") == nil, "Album role from Immich v2 ownerId")
+            let v3Album = try JSONDecoder().decode(AlbumDTO.self, from: Data(#"{"id":"al","albumName":"A","albumUsers":[{"role":"owner","user":{"id":"friend","name":"F"}},{"role":"editor","user":{"id":"me","name":"M"}}]}"#.utf8))
+            check(v3Album.role(for: "friend") == "owner" && v3Album.role(for: "me") == "editor", "Album role from Immich v3+ albumUsers")
+
+            let clearRating = String(decoding: try JSONEncoder().encode(AssetUpdateRequest(rating: 0)), as: UTF8.self)
+            check(clearRating == "{\"rating\":null}", "Clearing a rating sends null, not 0 (\(clearRating))")
+            let favoriteOnly = String(decoding: try JSONEncoder().encode(AssetUpdateRequest(isFavorite: true)), as: UTF8.self)
+            check(favoriteOnly == "{\"isFavorite\":true}", "Unedited fields are left out of asset updates (\(favoriteOnly))")
             try FileManager.default.removeItem(at: multipartURL)
             check(!FileManager.default.fileExists(atPath: multipartURL.path), "Temp multipart file cleaned up")
         } catch {
             check(false, "Streaming upload test threw error: \(error)")
         }
 
-        if failures.isEmpty {
-            print("ALL SELF-TESTS PASSED")
-            return 0
-        } else {
-            print("SELF-TEST FAILURES: \(failures.count)")
-            return 1
+        // Text selection over photos: two lines, "Hello world" above "Second", in a 1000 x 1000 view.
+        func textLine(_ text: String, top: CGFloat, words: [(CGFloat, CGFloat)]) -> RecognizedLine {
+            var remaining = words
+            return RecognizedLine(
+                text: text,
+                topLeft: CGPoint(x: words.first!.0, y: top), topRight: CGPoint(x: words.last!.1, y: top),
+                bottomLeft: CGPoint(x: words.first!.0, y: top - 0.05), bottomRight: CGPoint(x: words.last!.1, y: top - 0.05),
+                imageSize: CGSize(width: 1000, height: 1000)
+            ) { _ in
+                let word = remaining.removeFirst()
+                return (CGPoint(x: word.0, y: top - 0.025), CGPoint(x: word.1, y: top - 0.025))
+            }
         }
+        let textArea = CGSize(width: 1000, height: 1000)
+        var textSelection = PhotoTextSelection()
+        textSelection.lines = [
+            textLine("Hello world", top: 0.9, words: [(0.1, 0.3), (0.4, 0.6)]),
+            textLine("Second", top: 0.8, words: [(0.1, 0.3)])
+        ]
+        let hello = textSelection.lines[0]
+        check(hello.boundaries.count == 12 && hello.boundaries == hello.boundaries.sorted(), "Every character in a photo's text has a position")
+        let afterHe = CGPoint(x: hello.corners(of: 0..<2, in: textArea)[1].x, y: 875)
+        let afterWor = CGPoint(x: hello.corners(of: 0..<9, in: textArea)[1].x, y: 875)
+        textSelection.begin(at: afterHe, in: textArea, unit: .character)
+        textSelection.extend(to: afterWor, in: textArea)
+        check(textSelection.text == "llo wor", "Dragging selects part of a word (\(textSelection.text))")
+        textSelection.extend(to: CGPoint(x: 900, y: 775), in: textArea)
+        check(textSelection.text == "llo world\nSecond", "Dragging continues onto the next line (\(textSelection.text))")
+        textSelection.begin(at: CGPoint(x: 500, y: 875), in: textArea, unit: .word)
+        check(textSelection.text == "world", "Double-click selects a word (\(textSelection.text))")
+        check(textSelection.line(at: CGPoint(x: 800, y: 500), in: textArea) == nil, "Empty parts of a photo are not text")
+
+        // Small print found late still goes where it sits: left column first, each from the top.
+        let columns = [
+            textLine("L1", top: 0.90, words: [(0.05, 0.40)]), textLine("L3", top: 0.70, words: [(0.05, 0.40)]),
+            textLine("R1", top: 0.90, words: [(0.55, 0.90)]), textLine("R2", top: 0.80, words: [(0.55, 0.90)]),
+            textLine("L2", top: 0.80, words: [(0.05, 0.40)])
+        ]
+        let order = PhotoTextRecognizer.inReadingOrder(columns, imageSize: textArea).map(\.text).joined(separator: " ")
+        check(order == "L1 L2 L3 R1 R2", "Photo text is in reading order (\(order))")
+
+        let looseColumns = [
+            textLine("L1", top: 0.90, words: [(0.05, 0.40)]), textLine("R1", top: 0.90, words: [(0.55, 0.90)]),
+            textLine("R2", top: 0.78, words: [(0.55, 0.80)]), textLine("L2", top: 0.75, words: [(0.05, 0.30)]),
+            textLine("R3", top: 0.60, words: [(0.55, 0.90)]), textLine("L3", top: 0.45, words: [(0.05, 0.40)]),
+            textLine("R4", top: 0.30, words: [(0.55, 0.85)]), textLine("L4", top: 0.15, words: [(0.05, 0.40)])
+        ]
+        let looseOrder = PhotoTextRecognizer.inReadingOrder(looseColumns, imageSize: textArea).map(\.text).joined(separator: " ")
+        check(looseOrder == "L1 L2 L3 L4 R1 R2 R3 R4", "Wide gaps don't split a column of text (\(looseOrder))")
+        let heading = textLine("Heading", top: 0.98, words: [(0.05, 0.90)]), footer = textLine("Footer", top: 0.07, words: [(0.05, 0.90)])
+        let headingOrder = PhotoTextRecognizer.inReadingOrder([footer] + looseColumns + [heading], imageSize: textArea).map(\.text).joined(separator: " ")
+        check(headingOrder == "Heading L1 L2 L3 L4 R1 R2 R3 R4 Footer", "A heading over two columns comes first (\(headingOrder))")
+
+        // Photo edits
+        let photoSize = CGSize(width: 4000, height: 3000)
+        var cropTurn = PhotoEdit()
+        cropTurn.crop = CGRect(x: 0.25, y: 0, width: 0.5, height: 0.5)
+        cropTurn.turnClockwise()
+        cropTurn.flip()
+        let steps = cropTurn.immichEdits(for: photoSize) ?? []
+        check(
+            steps == [.crop(x: 1000, y: 0, width: 2000, height: 1500), .rotate(angle: 90), .mirror(axis: "horizontal")],
+            "Crop, turn and flip become Immich's own edits (\(steps))"
+        )
+        check(PhotoEdit(immichEdits: steps, source: photoSize) == cropTurn, "Immich's edits open again as they were saved")
+        var fourTurns = cropTurn
+        for _ in 0..<4 { fourTurns.turnClockwise() }
+        fourTurns.flip()
+        fourTurns.flip()
+        check(fourTurns.immichEdits(for: photoSize) == steps, "Four turns and two flips change nothing")
+
+        var tilted = PhotoEdit()
+        tilted.straighten = 10
+        check(tilted.immichEdits(for: photoSize) == nil, "A straightened photo needs a new file")
+        let visible = tilted.visibleCrop(of: photoSize)
+        let radians = 10 * Double.pi / 180
+        let cornersInside = [(visible.minX, visible.minY), (visible.maxX, visible.minY), (visible.minX, visible.maxY), (visible.maxX, visible.maxY)].allSatisfy { x, y in
+            let dx = (x - 0.5) * 4000, dy = (y - 0.5) * 3000
+            return abs(dx * cos(radians) + dy * sin(radians)) <= 2000.5 && abs(dy * cos(radians) - dx * sin(radians)) <= 1500.5
+        }
+        check(cornersInside && visible.width < 1, "Straightening trims the empty corners")
+        let square = PhotoEdit().crop(PhotoEdit.wholePhoto, dragging: .init(x: 1, y: 1), by: CGSize(width: -0.5, height: -0.5), ratio: 1, in: photoSize)
+        check(abs(square.width * 4000 - square.height * 3000) < 0.01, "A locked shape keeps its proportions")
+
+        for (handle, delta) in [(PhotoEdit.Handle(x: 1, y: 0), CGSize(width: -0.1, height: 0)), (.init(x: -1, y: 1), CGSize(width: 0.1, height: -0.2))] {
+            for ratio in [nil, 4.0 / 3] as [CGFloat?] {
+                let both = PhotoEdit().crop(PhotoEdit.wholePhoto, dragging: handle, by: delta, ratio: ratio, symmetric: true, in: photoSize)
+                check(
+                    abs(both.midX - 0.5) < 1e-9 && abs(both.midY - 0.5) < 1e-9 && abs(both.width - 0.8) < 1e-9,
+                    "A symmetrical drag moves both sides (\(both))"
+                )
+            }
+        }
+
+        var leaning = PhotoEdit()
+        leaning.vertical = 45
+        leaning.horizontal = -45
+        let corners = [(0.0, 0.0), (4000, 0), (0, 3000), (4000, 3000)].compactMap { leaning.perspective(in: photoSize)?.move(CGPoint(x: $0.0, y: $0.1)) }
+        check(
+            corners.count == 4 && corners[0].x <= 0 && corners[0].y <= 0 && corners[1].x >= 4000 && corners[2].y >= 3000 && corners[3].x >= 4000,
+            "Perspective always covers the frame (\(corners))"
+        )
+        check(corners.count == 4 && 2000 - corners[0].x > corners[3].x - 2000, "Vertical enlarges the top, and Horizontal below zero the left")
+        check(leaning.immichEdits(for: photoSize) == nil, "Perspective needs a new file")
+        var leaningTurned = leaning
+        for _ in 0..<4 { leaningTurned.turnClockwise() }
+        leaningTurned.flip()
+        leaningTurned.flip()
+        check(leaningTurned == leaning, "Perspective turns and flips with the photo")
+
+        // Video
+        var clip = VideoClip()
+        clip.trimStart(to: 3, in: 10)
+        clip.trimEnd(to: 7, in: 10)
+        check(clip.range(in: 10) == 3...7, "Trimming keeps the part between the handles")
+        clip.trimStart(to: 9, in: 10)
+        check(abs(clip.start - 6.5) < 1e-9, "The handles can't cross")
+        clip.trimStart(to: -2, in: 10)
+        clip.trimEnd(to: 12, in: 10)
+        check(clip == VideoClip(), "Handles back at the ends are no change")
+
+        // Selecting with Shift and Command
+        let gridItems = (0..<6).map { index in
+            var item = AssetRecord(id: "g\(index)", localDateTime: "2026-12-20T12:00:00Z")
+            if index == 2 || index == 4 { item.type = "VIDEO" }
+            return item
+        }
+        var grid = GridSelection()
+        check(grid.extend(to: "g3", in: ["g1"], items: gridItems, sameTypeOnly: false) == ["g1", "g2", "g3"], "Shift selects everything in between")
+        check(grid.extend(to: "g0", in: ["g1", "g2", "g3"], items: gridItems, sameTypeOnly: false) == ["g0", "g1"], "Shift again moves the end of the range")
+        check(grid.extend(to: "g5", in: ["g0", "g1"], items: gridItems, sameTypeOnly: true) == ["g1", "g3", "g5"], "Shift and Command select only the first item's type")
+        grid = GridSelection()
+        let toggled = grid.toggle("g4", in: ["g0"])
+        check(toggled == ["g0", "g4"] && grid.extend(to: "g5", in: toggled, items: gridItems, sameTypeOnly: false) == ["g0", "g4", "g5"], "A range starts at the last item added with Command")
+        check(grid.toggle("g4", in: ["g0", "g4", "g5"]) == ["g0", "g5"], "Command takes an item out again")
+
+        // Dragging several photos out
+        check(
+            SharingHelper.uniqueFileNames(["IMG_1.HEIC", "b.jpg", "img_1.heic", "IMG_1.HEIC", "IMG_1 2.heic", "clip", "clip"])
+                == ["IMG_1.HEIC", "b.jpg", "img_1 3.heic", "IMG_1 4.HEIC", "IMG_1 2.heic", "clip", "clip 2"],
+            "Photos dragged together get different file names"
+        )
+        let isFlippedOffMain = await Task.detached { [host = PhotoGridHostView(frame: .zero)] in host.isFlipped }.value
+        check(isFlippedOffMain, "The photo grid can be measured from any thread, as AppKit does when several photos are dragged")
+
+        // Looking closer
+        let closer = PhotoEditSession(asset: AssetRecord(id: "zoom", localDateTime: "2026-12-20T12:00:00Z"))
+        closer.stageSize = CGSize(width: 800, height: 600)
+        closer.zoom(by: 4)
+        check(closer.zoom == 1, "Zoom waits until the photo is ready")
+        check(!closer.hasChanges, "Zooming is not an edit")
+
+        // Color
+        for adjustment in PhotoColor.Adjustment.allCases {
+            for value in [adjustment.range.lowerBound, adjustment.range.upperBound] where value != 0 {
+                var last: Float = -1, rises = true
+                let pass = PhotoColor.Pass([adjustment: value], strength: 1)
+                for step in 0...150 {
+                    let level = pass.apply(SIMD3(repeating: Float(step) / 100)).x
+                    if level < last - 1e-5 { rises = false }
+                    last = level
+                }
+                check(rises, "\(adjustment.rawValue) \(Int(value)) never swaps light and dark")
+            }
+        }
+        let middleGray = SIMD3<Float>(repeating: 0.5)
+        check(PhotoColor.Pass([.exposure: 50], strength: 1).apply(middleGray).x > 0.6, "Exposure brightens")
+        let warmed = PhotoColor.Pass([.warmth: 50], strength: 1).apply(middleGray)
+        check(warmed.x > warmed.z, "Warmth moves from blue to red")
+        let grayed = PhotoColor.Pass([.saturation: -100], strength: 1).apply(SIMD3(0.9, 0.2, 0.4))
+        check(abs(grayed.x - grayed.z) < 1e-5, "Removing saturation leaves gray")
+        var tinted = PhotoEdit()
+        tinted.color[.tint] = 10
+        check(tinted.immichEdits(for: photoSize) == nil, "Color changes need a new file")
+        tinted.color[.tint] = 0
+        check(tinted == PhotoEdit(), "A slider back at zero is no change")
+        check(
+            PhotoColorPreview.automatic(levels: [0.05, 0.1, 0.2, 0.3, 0.4])[.exposure] > 0
+                && PhotoColorPreview.automatic(levels: [0.6, 0.8, 0.9, 0.95, 1])[.exposure] < 0,
+            "Auto brightens dark photos and tones down bright ones"
+        )
+
+        let editJSON = String(decoding: (try? JSONEncoder().encode(AssetEditDTO.rotate(angle: 90))) ?? Data(), as: UTF8.self)
+        check(editJSON.contains("\"action\":\"rotate\"") && editJSON.contains("\"parameters\":{\"angle\":90}"), "Edits are sent in Immich's format (\(editJSON))")
+
+        let quitting = PhotoEditSession(asset: AssetRecord(id: "quit", localDateTime: "2026-12-20T12:00:00Z"))
+        let quietQuit = quitting.quitWarning == nil
+        quitting.update { $0.flip() }
+        let asksToDiscard = quitting.quitWarning == "Discard your changes to this photo?"
+        quitting.savingMessage = "Saving…"
+        check(quietQuit && asksToDiscard && quitting.quitWarning == "Your edit is still being saved.", "Quitting asks only when an edit would be lost")
+
+        // Exported pixels: the synthetic photo's marked corner must land where the edit puts it.
+        do {
+            let context = CGContext(data: nil, width: 40, height: 20, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            context.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: 40, height: 20))
+            context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+            context.fill(CGRect(x: 0, y: 10, width: 10, height: 10)) // top left
+            let png = NSMutableData()
+            let destination = CGImageDestinationCreateWithData(png, UTType.png.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(destination, context.makeImage()!, nil)
+            CGImageDestinationFinalize(destination)
+
+            var turned = PhotoEdit()
+            turned.turnClockwise()
+            let output = try PhotoExporter.export(png as Data, edit: turned, fileName: "test.png")
+            let bitmap = NSBitmapImageRep(data: output.data)
+            let topRight = bitmap?.colorAt(x: 15, y: 3), topLeft = bitmap?.colorAt(x: 4, y: 3)
+            check(bitmap?.pixelsWide == 20 && bitmap?.pixelsHigh == 40, "A quarter turn swaps the exported photo's sides")
+            check((topRight?.redComponent ?? 0) > 0.8 && (topLeft?.blueComponent ?? 0) > 0.8, "A clockwise turn moves the top left corner to the top right")
+            check(output.fileName == "test_edited.png", "Edited files get their own name")
+
+            var gray = PhotoEdit()
+            gray.color.filter = .mono
+            gray.vertical = 20
+            let grayBitmap = NSBitmapImageRep(data: try PhotoExporter.export(png as Data, edit: gray, fileName: "test.png").data)
+            let pixel = grayBitmap?.colorAt(x: 30, y: 15), edge = grayBitmap?.colorAt(x: 39, y: 0)
+            check(
+                grayBitmap?.pixelsWide == 40 && abs((pixel?.redComponent ?? 0) - (pixel?.blueComponent ?? 1)) < 0.03 && (edge?.alphaComponent ?? 0) > 0.99,
+                "Filters and perspective are in the exported file"
+            )
+
+            // An HDR photo that is three times brighter than white, in orange.
+            let bright = CIImage(color: CIColor(red: 3, green: 1.5, blue: 0.6, colorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!)!)
+                .cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64))
+            let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)!
+            let hdrFile = CIContext().heifRepresentation(
+                of: bright.applyingFilter("CIColorClamp"), format: .RGBA8, colorSpace: displayP3, options: [.hdrImage: bright]
+            ) ?? Data()
+            var vivid = PhotoEdit()
+            vivid.color[.saturation] = 10
+            let hdrOutput = CIImage(data: try PhotoExporter.export(hdrFile, edit: vivid, fileName: "hdr.heic").data, options: [.expandToHDR: true])
+            let light = hdrOutput.map(Self.middlePixel) ?? .zero
+            check((hdrOutput?.contentHeadroom ?? 0) > 2 && light.x > 2.5 && light.x > light.z * 2, "Color changes keep HDR highlights and their color (\(light))")
+        } catch {
+            check(false, "Photo export threw error: \(error)")
+        }
+    }
+
+    /// Linear light, where 1 is white.
+    private static func middlePixel(of image: CIImage) -> SIMD4<Float> {
+        var pixel = SIMD4<Float>.zero
+        CIContext().render(
+            image, toBitmap: &pixel, rowBytes: 16, bounds: CGRect(x: image.extent.midX, y: image.extent.midY, width: 1, height: 1),
+            format: .RGBAf, colorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+        )
+        return pixel
+    }
+
+    private nonisolated static func pixels(of image: NSImage) -> Data {
+        // As on a Retina display
+        let (width, height) = (Int(image.size.width * 2), Int(image.size.height * 2))
+        guard let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return Data() }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        image.draw(in: NSRect(x: 0, y: 0, width: width, height: height))
+        NSGraphicsContext.restoreGraphicsState()
+        return context.data.map { Data(bytes: $0, count: width * height * 4) } ?? Data()
     }
 
     private static func makeSyntheticPNGData(width: Int, height: Int) -> Data? {

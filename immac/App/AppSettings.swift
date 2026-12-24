@@ -1,12 +1,162 @@
+import CoreGraphics
 import Foundation
 import Observation
+
+/// What happens to finished uploads, besides joining the Library.
+enum UploadAlbumMode: String, CaseIterable, Identifiable, Sendable {
+    case off, ask, auto
+
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .ask: return "Ask"
+        case .auto: return "Auto"
+        }
+    }
+}
+
+/// When the drag-to-upload popup shows up.
+enum DropPopupTrigger: String, CaseIterable, Identifiable, Sendable {
+    case approaching, immediately
+
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .approaching: return "When Approaching"
+        case .immediately: return "Immediately"
+        }
+    }
+}
+
+/// Where the popup shows up when it appears immediately.
+enum DropPopupPlacement: String, CaseIterable, Identifiable, Sendable {
+    case menuBarIcon, cursor, top, bottom
+
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .menuBarIcon: return "Below Menu Bar Icon"
+        case .cursor: return "Next to Cursor"
+        case .top: return "Top"
+        case .bottom: return "Bottom"
+        }
+    }
+}
+
+/// Which side of the cursor the popup goes on when it appears next to it.
+enum DropPopupCursorSide: String, CaseIterable, Identifiable, Sendable {
+    case left, right, above, below, on
+
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .left: return "Left"
+        case .right: return "Right"
+        case .above: return "Above"
+        case .below: return "Below"
+        case .on: return "On Cursor"
+        }
+    }
+}
+
+/// Where the person placed the upload popup, as a share of the room it has on each display, so it keeps its place
+/// when the resolution changes. Displays without a place of their own use the one saved last.
+struct DropPopupPosition: Codable, Equatable, Sendable {
+    private(set) var places: [String: CGPoint] = [:]
+    private(set) var latest = CGPoint(x: 0.5, y: 0.5)
+
+    mutating func save(_ center: CGPoint, display: String, area: CGRect) {
+        let room = DropPopupLayout.room(in: area)
+        let point = DropPopupLayout.clamped(center, to: area)
+        latest = CGPoint(
+            x: room.width > 0 ? (point.x - room.minX) / room.width : 0.5,
+            y: room.height > 0 ? (point.y - room.minY) / room.height : 0.5
+        )
+        places[display] = latest
+    }
+
+    func center(display: String, area: CGRect) -> CGPoint {
+        let place = places[display] ?? latest
+        let room = DropPopupLayout.room(in: area)
+        return DropPopupLayout.clamped(CGPoint(x: room.minX + place.x * room.width, y: room.minY + place.y * room.height), to: area)
+    }
+}
+
+struct WatchedFolder: Codable, Identifiable, Equatable, Sendable {
+    let id: UUID
+    var path: String
+    let bookmark: Data
+}
+
+/// An expandable group in the sidebar.
+enum SidebarGroup: String, CaseIterable, Sendable {
+    case explore
+    case utilities
+
+    var title: String {
+        switch self {
+        case .explore: return "Explore"
+        case .utilities: return "Utilities"
+        }
+    }
+}
+
+/// One row of the sidebar order: a page, or the heading of a group that holds the pages below it.
+struct SidebarItem: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    var isEnabled: Bool = true
+
+    var section: SidebarSection? { SidebarSection(rawValue: id) }
+    var group: SidebarGroup? { SidebarGroup(rawValue: id) }
+
+    init(_ section: SidebarSection) { id = section.rawValue }
+    init(_ group: SidebarGroup) { id = group.rawValue }
+
+    private static let utilityPages: [SidebarSection] = [.duplicates, .tags]
+
+    static let defaultOrder: [SidebarItem] =
+        ([.library, .albums, .favorites, .shared, .archive, .trash] as [SidebarSection]).map { SidebarItem($0) }
+        + [SidebarItem(SidebarGroup.explore)]
+        + ([.people, .places, .memories, .lockedFolder] as [SidebarSection]).map { SidebarItem($0) }
+        + [SidebarItem(SidebarGroup.utilities)]
+        + utilityPages.map { SidebarItem($0) }
+
+    /// Repairs a saved order: drops unknown and repeated rows, and adds pages it doesn't know about yet.
+    static func normalized(_ saved: [SidebarItem]) -> [SidebarItem] {
+        var seen = Set<String>()
+        var items = saved.filter { ($0.section != nil || $0.group != nil) && seen.insert($0.id).inserted }
+        if !items.isEmpty, !seen.contains(SidebarGroup.utilities.rawValue) {
+            // Saved before Utilities existed, so move its pages there and keep whether they were on
+            let pages = utilityPages.map { page in
+                items.first { $0.section == page } ?? SidebarItem(page)
+            }
+            items.removeAll { item in pages.contains { $0.id == item.id } }
+            seen.formUnion(pages.map(\.id))
+            seen.insert(SidebarGroup.utilities.rawValue)
+            let missing = defaultOrder.filter { !seen.contains($0.id) }
+            return normalized(items + missing + [SidebarItem(SidebarGroup.utilities)] + pages)
+        }
+        for item in defaultOrder where !seen.contains(item.id) {
+            items.append(item)
+        }
+        if !items.contains(where: { $0.section != nil && $0.isEnabled }) {
+            for i in items.indices { items[i].isEnabled = true }
+        }
+        return items
+    }
+}
 
 @Observable
 @MainActor
 final class AppSettings {
     static let shared = AppSettings()
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
 
     var groupByMonth: Bool {
         didSet { defaults.set(groupByMonth, forKey: Keys.groupByMonth) }
@@ -51,7 +201,7 @@ final class AppSettings {
         didSet { defaults.set(realtimeWebSocketEnabled, forKey: Keys.realtimeWebSocketEnabled) }
     }
 
-    /// 0 = Off (Manual & Push only), up to 60 minutes.
+    /// 0 = Off (Manual & Push only), up to 120 minutes.
     var backgroundSyncMinutes: Double {
         didSet { defaults.set(backgroundSyncMinutes, forKey: Keys.backgroundSyncMinutes) }
     }
@@ -64,29 +214,108 @@ final class AppSettings {
         didSet { defaults.set(runInBackground, forKey: Keys.runInBackground) }
     }
 
+    /// Hides the Dock icon while no window is open, and keeps the window closed when launched at login.
+    /// Only applies when running in the background.
+    var hideDockIcon: Bool {
+        didSet { defaults.set(hideDockIcon, forKey: Keys.hideDockIcon) }
+    }
+
+    /// Whether a launch by Launch at Login leaves only the menu bar icon.
+    var opensInMenuBarAtLogin: Bool { runInBackground && hideDockIcon }
+
+    /// Shows a small drop target while media is dragged anywhere on the Mac.
+    var dropPopupEnabled: Bool {
+        didSet { defaults.set(dropPopupEnabled, forKey: Keys.dropPopupEnabled) }
+    }
+
+    var dropPopupTrigger: DropPopupTrigger {
+        didSet { defaults.set(dropPopupTrigger.rawValue, forKey: Keys.dropPopupTrigger) }
+    }
+
+    var dropPopupPlacement: DropPopupPlacement {
+        didSet { defaults.set(dropPopupPlacement.rawValue, forKey: Keys.dropPopupPlacement) }
+    }
+
+    var dropPopupCursorSide: DropPopupCursorSide {
+        didSet { defaults.set(dropPopupCursorSide.rawValue, forKey: Keys.dropPopupCursorSide) }
+    }
+
+    var dropPopupNearMenuBarIcon: Bool {
+        didSet { defaults.set(dropPopupNearMenuBarIcon, forKey: Keys.dropPopupNearMenuBarIcon) }
+    }
+
+    var dropPopupNearEdges: Bool {
+        didSet { defaults.set(dropPopupNearEdges, forKey: Keys.dropPopupNearEdges) }
+    }
+
+    /// Puts the popup where the person placed it, whichever way it appears.
+    var dropPopupCustomPosition: Bool {
+        didSet { defaults.set(dropPopupCustomPosition, forKey: Keys.dropPopupCustomPosition) }
+    }
+
+    var dropPopupPosition: DropPopupPosition {
+        didSet { defaults.set(try? JSONEncoder().encode(dropPopupPosition), forKey: Keys.dropPopupPosition) }
+    }
+
+    var dropPopupShowsProgress: Bool {
+        didSet { defaults.set(dropPopupShowsProgress, forKey: Keys.dropPopupShowsProgress) }
+    }
+
+    /// Shown at launch until the server answers.
+    var lastStorageSummary: StorageSummary? {
+        didSet { defaults.set(lastStorageSummary.flatMap { try? JSONEncoder().encode($0) }, forKey: Keys.lastStorageSummary) }
+    }
+
     var maxDiskCacheGB: Double {
         didSet { defaults.set(maxDiskCacheGB, forKey: Keys.maxDiskCacheGB) }
     }
 
-    var watchedFolderBookmark: Data? {
-        didSet {
-            if let data = watchedFolderBookmark {
-                defaults.set(data, forKey: Keys.watchedFolderBookmark)
-            } else {
-                defaults.removeObject(forKey: Keys.watchedFolderBookmark)
-            }
-        }
+    var watchedFolders: [WatchedFolder] {
+        didSet { defaults.set(try? JSONEncoder().encode(watchedFolders), forKey: Keys.watchedFolders) }
     }
 
-    var watchedFolderDisplayPath: String? {
-        didSet {
-            if let path = watchedFolderDisplayPath {
-                defaults.set(path, forKey: Keys.watchedFolderDisplayPath)
-            } else {
-                defaults.removeObject(forKey: Keys.watchedFolderDisplayPath)
-            }
-        }
+    /// Whether files added to a watched folder while the app was closed are uploaded when it opens.
+    var checkWatchedFoldersOnStart: Bool {
+        didSet { defaults.set(checkWatchedFoldersOnStart, forKey: Keys.checkWatchedFoldersOnStart) }
     }
+
+    var sidebarItems: [SidebarItem] {
+        didSet { defaults.set(try? JSONEncoder().encode(sidebarItems), forKey: Keys.sidebarItems) }
+    }
+
+    /// The page chosen to open at launch. Use `resolvedDefaultPage`, since this one may have been turned off.
+    var defaultPage: SidebarSection {
+        didSet { defaults.set(defaultPage.rawValue, forKey: Keys.defaultPage) }
+    }
+
+    var enabledPages: [SidebarSection] {
+        sidebarItems.filter(\.isEnabled).compactMap(\.section)
+    }
+
+    var resolvedDefaultPage: SidebarSection {
+        enabledPages.contains(defaultPage) ? defaultPage : (enabledPages.first ?? .library)
+    }
+
+    var uploadAlbumMode: UploadAlbumMode {
+        didSet { defaults.set(uploadAlbumMode.rawValue, forKey: Keys.uploadAlbumMode) }
+    }
+
+    /// The album uploads go to. `nil` until a new album has been created on first use.
+    var uploadAlbumId: String? {
+        didSet { defaults.set(uploadAlbumId, forKey: Keys.uploadAlbumId) }
+    }
+
+    var uploadAlbumName: String {
+        didSet { defaults.set(uploadAlbumName, forKey: Keys.uploadAlbumName) }
+    }
+
+    /// The album name to show and create, falling back to this Mac's name when left blank.
+    var resolvedUploadAlbumName: String {
+        let trimmed = uploadAlbumName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? Self.deviceName : trimmed
+    }
+
+    static let deviceName: String = Host.current().localizedName ?? "Mac"
 
     var lastSyncedAt: Date? {
         didSet {
@@ -118,14 +347,34 @@ final class AppSettings {
         static let backgroundSyncMinutes = "pref.backgroundSyncMinutes"
         static let pauseOnLowPowerOrConstrained = "pref.pauseOnLowPowerOrConstrained"
         static let runInBackground = "pref.runInBackground"
+        static let hideDockIcon = "pref.hideDockIcon"
+        static let dropPopupEnabled = "pref.dropPopupEnabled"
+        static let dropPopupTrigger = "pref.dropPopupTrigger"
+        static let dropPopupPlacement = "pref.dropPopupPlacement"
+        static let dropPopupCursorSide = "pref.dropPopupCursorSide"
+        static let dropPopupNearMenuBarIcon = "pref.dropPopupNearMenuBarIcon"
+        static let dropPopupNearEdges = "pref.dropPopupNearEdges"
+        static let dropPopupCustomPosition = "pref.dropPopupCustomPosition"
+        static let dropPopupPosition = "pref.dropPopupPosition"
+        static let dropPopupShowsProgress = "pref.dropPopupShowsProgress"
+        static let lastStorageSummary = "pref.lastStorageSummary"
         static let maxDiskCacheGB = "pref.maxDiskCacheGB"
         static let watchedFolderBookmark = "pref.watchedFolderBookmark"
         static let watchedFolderDisplayPath = "pref.watchedFolderDisplayPath"
+        static let watchedFolders = "pref.watchedFolders"
+        static let checkWatchedFoldersOnStart = "pref.checkWatchedFoldersOnStart"
+        static let sidebarItems = "pref.sidebarItems"
+        static let defaultPage = "pref.defaultPage"
+        static let uploadAlbumMode = "pref.uploadAlbumMode"
+        static let uploadAlbumId = "pref.uploadAlbumId"
+        static let uploadAlbumName = "pref.uploadAlbumName"
         static let lastSyncedAt = "pref.lastSyncedAt"
         static let deviceId = "pref.deviceId"
     }
 
-    private init() {
+    /// The self-test passes its own `defaults`, so it can't change what the person saved.
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         self.groupByMonth = defaults.object(forKey: Keys.groupByMonth) as? Bool ?? true
         let savedRowHeight = defaults.double(forKey: Keys.gridRowHeight)
         self.gridRowHeight = savedRowHeight > 0 ? min(max(savedRowHeight, 120), 360) : 210
@@ -138,10 +387,44 @@ final class AppSettings {
         self.backgroundSyncMinutes = defaults.object(forKey: Keys.backgroundSyncMinutes) as? Double ?? 15
         self.pauseOnLowPowerOrConstrained = defaults.object(forKey: Keys.pauseOnLowPowerOrConstrained) as? Bool ?? true
         self.runInBackground = defaults.object(forKey: Keys.runInBackground) as? Bool ?? false
+        self.hideDockIcon = defaults.object(forKey: Keys.hideDockIcon) as? Bool ?? false
+        self.dropPopupEnabled = defaults.object(forKey: Keys.dropPopupEnabled) as? Bool ?? false
+        self.dropPopupTrigger = defaults.string(forKey: Keys.dropPopupTrigger).flatMap(DropPopupTrigger.init) ?? .approaching
+        self.dropPopupPlacement = defaults.string(forKey: Keys.dropPopupPlacement).flatMap(DropPopupPlacement.init) ?? .menuBarIcon
+        self.dropPopupCursorSide = defaults.string(forKey: Keys.dropPopupCursorSide).flatMap(DropPopupCursorSide.init) ?? .right
+        self.dropPopupNearMenuBarIcon = defaults.object(forKey: Keys.dropPopupNearMenuBarIcon) as? Bool ?? true
+        self.dropPopupNearEdges = defaults.object(forKey: Keys.dropPopupNearEdges) as? Bool ?? true
+        self.dropPopupCustomPosition = defaults.object(forKey: Keys.dropPopupCustomPosition) as? Bool ?? false
+        self.dropPopupPosition = defaults.data(forKey: Keys.dropPopupPosition).flatMap {
+            try? JSONDecoder().decode(DropPopupPosition.self, from: $0)
+        } ?? DropPopupPosition()
+        self.dropPopupShowsProgress = defaults.object(forKey: Keys.dropPopupShowsProgress) as? Bool ?? true
+        self.lastStorageSummary = defaults.data(forKey: Keys.lastStorageSummary).flatMap {
+            try? JSONDecoder().decode(StorageSummary.self, from: $0)
+        }
         let savedCacheGB = defaults.double(forKey: Keys.maxDiskCacheGB)
         self.maxDiskCacheGB = savedCacheGB > 0 ? min(max(savedCacheGB, 1), 10) : 3
-        self.watchedFolderBookmark = defaults.data(forKey: Keys.watchedFolderBookmark)
-        self.watchedFolderDisplayPath = defaults.string(forKey: Keys.watchedFolderDisplayPath)
+        let store = defaults
+        func decoded<T: Decodable>(_ type: T.Type, _ key: String) -> T? {
+            store.data(forKey: key).flatMap { try? JSONDecoder().decode(type, from: $0) }
+        }
+        if let saved = decoded([WatchedFolder].self, Keys.watchedFolders) {
+            self.watchedFolders = saved
+        } else if let bookmark = defaults.data(forKey: Keys.watchedFolderBookmark),
+                  let path = defaults.string(forKey: Keys.watchedFolderDisplayPath) {
+            // Earlier versions watched a single folder
+            let folders = [WatchedFolder(id: UUID(), path: path, bookmark: bookmark)]
+            self.watchedFolders = folders
+            defaults.set(try? JSONEncoder().encode(folders), forKey: Keys.watchedFolders)
+        } else {
+            self.watchedFolders = []
+        }
+        self.checkWatchedFoldersOnStart = defaults.object(forKey: Keys.checkWatchedFoldersOnStart) as? Bool ?? true
+        self.sidebarItems = SidebarItem.normalized(decoded([SidebarItem].self, Keys.sidebarItems) ?? [])
+        self.defaultPage = defaults.string(forKey: Keys.defaultPage).flatMap(SidebarSection.init) ?? .library
+        self.uploadAlbumMode = defaults.string(forKey: Keys.uploadAlbumMode).flatMap(UploadAlbumMode.init) ?? .off
+        self.uploadAlbumId = defaults.string(forKey: Keys.uploadAlbumId)
+        self.uploadAlbumName = defaults.string(forKey: Keys.uploadAlbumName) ?? Self.deviceName
         let savedLastSync = defaults.double(forKey: Keys.lastSyncedAt)
         self.lastSyncedAt = savedLastSync > 0 ? Date(timeIntervalSince1970: savedLastSync) : nil
     }

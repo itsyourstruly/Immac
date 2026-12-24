@@ -3,27 +3,44 @@ import AppKit
 import ServiceManagement
 import UniformTypeIdentifiers
 
+enum SettingsTab: Hashable, Sendable {
+    case sync, uploads, folder, background, appearance, storage, account
+}
+
 struct SettingsWindowView: View {
     @Bindable var appState: AppState
 
     var body: some View {
-        TabView {
+        TabView(selection: $appState.settingsTab) {
             SyncSettingsTab(appState: appState)
                 .tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
+                .tag(SettingsTab.sync)
+
+            UploadSettingsTab(appState: appState)
+                .tabItem { Label("Uploads", systemImage: "arrow.up.circle") }
+                .tag(SettingsTab.uploads)
+
+            FolderSettingsTab(appState: appState)
+                .tabItem { Label("Folder", systemImage: "folder") }
+                .tag(SettingsTab.folder)
 
             BackgroundMenuBarSettingsTab(appState: appState)
                 .tabItem { Label("Background", systemImage: "menubar.rectangle") }
+                .tag(SettingsTab.background)
 
             AppearanceSettingsTab(appState: appState)
                 .tabItem { Label("Appearance", systemImage: "square.grid.3x3") }
+                .tag(SettingsTab.appearance)
 
             StorageCacheSettingsTab(appState: appState)
                 .tabItem { Label("Storage", systemImage: "internaldrive") }
+                .tag(SettingsTab.storage)
 
             AccountSettingsTab(appState: appState)
                 .tabItem { Label("Account", systemImage: "person.circle") }
+                .tag(SettingsTab.account)
         }
-        .frame(width: 520, height: 360)
+        .frame(width: 560, height: 460)
         .padding(12)
     }
 }
@@ -34,7 +51,7 @@ private struct SyncSettingsTab: View {
     var body: some View {
         Form {
             Toggle(
-                "Real-Time Auto-Refresh (WebSocket)",
+                "Real-Time Updates",
                 isOn: Binding(
                     get: { appState.settings.realtimeWebSocketEnabled },
                     set: {
@@ -43,11 +60,9 @@ private struct SyncSettingsTab: View {
                     }
                 )
             )
-            Text("Connects to Immich's Socket.IO endpoint for instant updates when other devices upload or edit media.")
+            Text("Immich tells this Mac when something changes, so new photos appear within seconds. It uses very little power, because nothing happens until there is a change.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-
-            Divider()
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
@@ -65,19 +80,28 @@ private struct SyncSettingsTab: View {
                             appState.onSyncSettingsChanged?()
                         }
                     ),
-                    in: 0...60,
+                    in: 0...120,
                     step: 5
-                )
-                HStack {
-                    Text("Off").font(.caption2).foregroundStyle(.tertiary)
-                    Spacer()
-                    Text("15m").font(.caption2).foregroundStyle(.tertiary)
-                    Spacer()
-                    Text("30m").font(.caption2).foregroundStyle(.tertiary)
-                    Spacer()
-                    Text("60m").font(.caption2).foregroundStyle(.tertiary)
+                ) {
+                    Text("Background Sync Interval")
                 }
+                // Otherwise the form keeps half the row free for the label
+                .labelsHidden()
+                .frame(maxWidth: .infinity)
+                HStack {
+                    Text("Off")
+                    ForEach([30, 60, 90, 120], id: \.self) { minutes in
+                        Spacer()
+                        Text("\(minutes)m")
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
             }
+
+            Text("A regular check that catches anything real-time updates miss, such as changes made while the connection was down.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
             Toggle(
                 "Pause Sync on Low Power / Constrained Network",
@@ -89,6 +113,10 @@ private struct SyncSettingsTab: View {
                     }
                 )
             )
+
+            Text("Skips the background sync interval in Low Power Mode, in Low Data Mode and on a personal hotspot. Real-time updates keep running.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
             if let last = appState.settings.lastSyncedAt {
                 LabeledContent("Last Synced") {
@@ -102,7 +130,91 @@ private struct SyncSettingsTab: View {
 
     private var intervalLabel: String {
         let m = Int(appState.settings.backgroundSyncMinutes.rounded())
-        return m == 0 ? "Off (Manual & Push)" : "Every \(m) min"
+        return m == 0 ? "Off" : "Every \(m) min"
+    }
+}
+
+private struct UploadSettingsTab: View {
+    @Bindable var appState: AppState
+
+    private var settings: AppSettings { appState.settings }
+
+    private var editableAlbums: [AlbumDTO] {
+        let userId = appState.currentUser?.id ?? appState.credentials?.userId
+        return appState.albums.filter { ["owner", "editor"].contains($0.role(for: userId)) }
+    }
+
+    var body: some View {
+        Form {
+            Picker(
+                "Add Uploads to Album",
+                selection: Binding(
+                    get: { settings.uploadAlbumMode },
+                    set: { settings.uploadAlbumMode = $0 }
+                )
+            ) {
+                ForEach(UploadAlbumMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            Text(modeDescription)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if settings.uploadAlbumMode != .off {
+                Picker(
+                    "Album",
+                    selection: Binding(
+                        get: { settings.uploadAlbumId },
+                        set: { id in
+                            settings.uploadAlbumId = id
+                            settings.uploadAlbumName = editableAlbums.first { $0.id == id }?.albumName ?? AppSettings.deviceName
+                        }
+                    )
+                ) {
+                    Text("New Album").tag(String?.none)
+                    Divider()
+                    if let id = settings.uploadAlbumId, !editableAlbums.contains(where: { $0.id == id }) {
+                        Text(settings.resolvedUploadAlbumName).tag(Optional(id))
+                    }
+                    ForEach(editableAlbums) { album in
+                        Text(album.albumName).tag(Optional(album.id))
+                    }
+                }
+
+                if settings.uploadAlbumId == nil {
+                    TextField(
+                        "Name",
+                        text: Binding(
+                            get: { settings.uploadAlbumName },
+                            set: { settings.uploadAlbumName = $0 }
+                        ),
+                        prompt: Text(AppSettings.deviceName)
+                    )
+                    Text("Created with your first upload. If you already have an album with this name, that one is used.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .task {
+            if let list = try? await appState.apiClient.fetchAlbums() {
+                appState.albums = list
+            }
+        }
+    }
+
+    private var modeDescription: String {
+        switch settings.uploadAlbumMode {
+        case .off:
+            return "Uploads go to your Library only."
+        case .ask:
+            return "Shows a button in the upload list to add finished uploads to the album, including those from Immac Upload in Finder."
+        case .auto:
+            return "Everything you upload from this Mac from now on is added, including watched folders, files dropped on the menu bar icon or the upload popup, and Immac Upload in Finder. Photos already in Immich are left as they are."
+        }
     }
 }
 
@@ -110,6 +222,7 @@ private struct BackgroundMenuBarSettingsTab: View {
     @Bindable var appState: AppState
     @State private var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
     @State private var loginError: String?
+    @State private var placer = DropPopupPlacer()
 
     var body: some View {
         Form {
@@ -118,14 +231,31 @@ private struct BackgroundMenuBarSettingsTab: View {
                 isOn: Binding(
                     get: { appState.settings.runInBackground },
                     set: {
-                        appState.settings.runInBackground = $0
+                        let isOn = $0
+                        withAnimation { appState.settings.runInBackground = isOn }
                         appState.onBackgroundModeChanged?()
                     }
                 )
             )
-            Text("When closed, immac stays active in the menu bar and immediately purges its in-memory image cache to minimize idle RAM. You can drop media directly onto the menu bar icon to upload.")
+            Text("When closed, immac stays active in the menu bar and immediately purges its in-memory image cache to minimize idle RAM.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+
+            if appState.settings.runInBackground {
+                Toggle(
+                    "Hide Dock Icon",
+                    isOn: Binding(
+                        get: { appState.settings.hideDockIcon },
+                        set: {
+                            appState.settings.hideDockIcon = $0
+                            appState.onBackgroundModeChanged?()
+                        }
+                    )
+                )
+                Text("Closing the window leaves only the menu bar icon. The Dock icon returns when you open immac again. With Launch at Login, immac starts in the menu bar without opening its window.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             Toggle("Launch at Login", isOn: $launchAtLogin)
                 .onChange(of: launchAtLogin) { _, enabled in
@@ -147,42 +277,219 @@ private struct BackgroundMenuBarSettingsTab: View {
                     .foregroundStyle(.red)
             }
 
-            Divider()
+            dropPopupSection
 
-            LabeledContent("Watched Folder") {
-                HStack {
-                    Text(appState.settings.watchedFolderDisplayPath ?? "None")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Button("Choose…") {
-                        pickWatchedFolder()
-                    }
-                    if appState.settings.watchedFolderBookmark != nil {
-                        Button("Clear") {
-                            appState.settings.watchedFolderBookmark = nil
-                            appState.settings.watchedFolderDisplayPath = nil
-                            appState.onWatchedFolderChanged?()
+            Section("Finder") {
+                LabeledContent("Right-Click Menu") {
+                    Button("Open System Settings") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension?Services") {
+                            NSWorkspace.shared.open(url)
                         }
                     }
                 }
+                Text("Right-click photos or videos in Finder and choose Immac Upload, which may be under Services. To hide it, open System Settings here and turn off Immac Upload under Pictures.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
     }
 
-    private func pickWatchedFolder() {
+    @ViewBuilder
+    private var dropPopupSection: some View {
+        @Bindable var settings = appState.settings
+        Section("Drag to Upload") {
+            Toggle("Show Upload Popup When Dragging Media", isOn: $settings.dropPopupEnabled)
+                .onChange(of: settings.dropPopupEnabled) {
+                    appState.onDropPopupChanged?()
+                    placer.cancel()
+                }
+                .onChange(of: settings.dropPopupCustomPosition) { placer.cancel() }
+                .onDisappear { placer.cancel() }
+            Text("A small circle appears while you drag a photo or video. Drop it there to upload.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if settings.dropPopupEnabled {
+                let isCustom = settings.dropPopupCustomPosition
+                Picker("Appears", selection: $settings.dropPopupTrigger) {
+                    ForEach(DropPopupTrigger.allCases) { Text($0.label).tag($0) }
+                }
+                switch settings.dropPopupTrigger {
+                case .approaching:
+                    // One of the two has to stay on, or the popup would never appear
+                    Toggle("Menu Bar Icon", isOn: $settings.dropPopupNearMenuBarIcon)
+                        .disabled(isCustom || settings.dropPopupNearMenuBarIcon && !settings.dropPopupNearEdges)
+                    Toggle("Screen Edges", isOn: $settings.dropPopupNearEdges)
+                        .disabled(isCustom || settings.dropPopupNearEdges && !settings.dropPopupNearMenuBarIcon)
+                case .immediately:
+                    Picker("Position", selection: $settings.dropPopupPlacement) {
+                        ForEach(DropPopupPlacement.allCases) { Text($0.label).tag($0) }
+                    }
+                    .disabled(isCustom)
+                    if settings.dropPopupPlacement == .cursor {
+                        Picker("Side", selection: $settings.dropPopupCursorSide) {
+                            ForEach(DropPopupCursorSide.allCases) { Text($0.label).tag($0) }
+                        }
+                        .disabled(isCustom)
+                    }
+                }
+                Toggle("Custom Position", isOn: $settings.dropPopupCustomPosition.animation())
+                if isCustom {
+                    LabeledContent {
+                        Button(placer.isPlacing ? "Save Position" : "Place Popup") {
+                            if placer.isPlacing {
+                                placer.save(to: &settings.dropPopupPosition)
+                            } else {
+                                placer.start(from: settings.dropPopupPosition)
+                            }
+                        }
+                    } label: {
+                        Text("Popup Position")
+                        Text(placer.isPlacing
+                            ? "Drag the circle to where you want it, then save."
+                            : settings.dropPopupTrigger == .approaching
+                                ? "Appears when you drag media near the spot you choose."
+                                : "Appears at the spot you choose as soon as you drag media.")
+                    }
+                }
+                Toggle("Show Upload Progress", isOn: $settings.dropPopupShowsProgress)
+            }
+        }
+    }
+}
+
+private struct FolderSettingsTab: View {
+    @Bindable var appState: AppState
+
+    private var selection: Set<UUID> { appState.selectedWatchedFolders }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Watched Folders")
+                .font(.headline)
+            Text("New photos and videos in these folders are uploaded while immac is running.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            VStack(spacing: 0) {
+                ScrollViewReader { proxy in
+                    List(selection: $appState.selectedWatchedFolders) {
+                        ForEach(appState.settings.watchedFolders) { folder in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text((folder.path as NSString).lastPathComponent)
+                                    Text(folder.path)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer()
+                                if appState.missingWatchedFolders.contains(folder.id) {
+                                    Text("Missing")
+                                        .font(.callout)
+                                        .foregroundStyle(.red)
+                                        .help("This folder was deleted or can't be reached. Watching starts again if it comes back.")
+                                }
+                            }
+                            .padding(.vertical, 2)
+                            .tag(folder.id)
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .onDeleteCommand { removeSelected() }
+                    // Selected from the sidebar, a folder may be further down the list
+                    .onChange(of: selection, initial: true) { _, selection in
+                        if let first = appState.settings.watchedFolders.first(where: { selection.contains($0.id) }) {
+                            proxy.scrollTo(first.id)
+                        }
+                    }
+                }
+
+                ListEditBar(
+                    addLabel: "Add Folder", removeLabel: "Remove Selected Folder",
+                    canRemove: !selection.isEmpty, onAdd: addFolders, onRemove: removeSelected
+                )
+            }
+            .editableListBox()
+
+            Divider()
+
+            Toggle(
+                "Check for new media on app start",
+                isOn: Binding(
+                    get: { appState.settings.checkWatchedFoldersOnStart },
+                    set: { appState.settings.checkWatchedFoldersOnStart = $0 }
+                )
+            )
+            Text("Uploads anything added to these folders while immac was closed.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(16)
+    }
+
+    private func removeSelected() {
+        guard !selection.isEmpty else { return }
+        appState.settings.watchedFolders.removeAll { selection.contains($0.id) }
+        appState.selectedWatchedFolders = []
+        appState.onWatchedFoldersChanged?([:])
+    }
+
+    private func addFolders() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Watch Folder"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        if let bookmark = try? url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil) {
-            appState.settings.watchedFolderBookmark = bookmark
-            appState.settings.watchedFolderDisplayPath = url.path
-            appState.onWatchedFolderChanged?()
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Watch"
+        guard panel.runModal() == .OK else { return }
+
+        // A folder inside a watched one is already covered, and would upload everything twice
+        func overlaps(_ a: String, _ b: String) -> Bool {
+            a == b || a.hasPrefix(b + "/") || b.hasPrefix(a + "/")
+        }
+        var added: [WatchedFolder] = []
+        var skipped: [String] = []
+        for url in panel.urls {
+            let watched = (appState.settings.watchedFolders + added).map(\.path)
+            if watched.contains(where: { overlaps($0, url.path) }) {
+                skipped.append(url.lastPathComponent)
+            } else if let bookmark = try? url.bookmarkData(
+                options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil
+            ) {
+                added.append(WatchedFolder(id: UUID(), path: url.path, bookmark: bookmark))
+            }
+        }
+        if !skipped.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "Already watching \(skipped.formatted())"
+            alert.informativeText = "A folder can't be added when it is inside a watched folder, or contains one."
+            alert.runModal()
+        }
+        guard !added.isEmpty else { return }
+
+        let urls = added.map { URL(fileURLWithPath: $0.path) }
+        Task {
+            let existing = await Task.detached(priority: .userInitiated) {
+                StreamingUploadBuilder.scanMediaURLs(from: urls).count
+            }.value
+            var uploadExisting = false
+            if existing > 0 {
+                let place = added.count == 1 ? "\"\(urls[0].lastPathComponent)\"" : "these folders"
+                let alert = NSAlert()
+                alert.messageText = "Upload the \(existing) item\(existing == 1 ? "" : "s") already in \(place)?"
+                alert.informativeText = "Files already in Immich are skipped. New files are uploaded either way."
+                alert.addButton(withTitle: "Upload")
+                alert.addButton(withTitle: "Only New Files")
+                alert.addButton(withTitle: "Cancel")
+                let choice = alert.runModal()
+                if choice == .alertThirdButtonReturn { return }
+                uploadExisting = choice == .alertFirstButtonReturn
+            }
+            appState.settings.watchedFolders.append(contentsOf: added)
+            appState.onWatchedFoldersChanged?(Dictionary(uniqueKeysWithValues: added.map { ($0.id, uploadExisting) }))
         }
     }
 }
@@ -190,49 +497,82 @@ private struct BackgroundMenuBarSettingsTab: View {
 private struct AppearanceSettingsTab: View {
     @Bindable var appState: AppState
 
+    private var settings: AppSettings { appState.settings }
+
     var body: some View {
-        Form {
-            Toggle(
-                "Group by Month",
-                isOn: Binding(
-                    get: { appState.settings.groupByMonth },
-                    set: { appState.settings.groupByMonth = $0 }
-                )
-            )
-            Text("Show sticky Month Year section headers using Immich's timezone-agnostic capture date, or switch to a continuous photo wall.")
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Sidebar")
+                .font(.headline)
+            Text("Drag to reorder. Pages below Explore or Utilities are grouped under that heading.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            Toggle(
-                "Match Aspect Ratio",
-                isOn: Binding(
-                    get: { appState.settings.matchAspectRatio },
-                    set: { appState.settings.matchAspectRatio = $0 }
-                )
-            )
-            Text("Display photos and videos at their native aspect ratio, or turn off for a uniform 1:1 square grid.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Grid Columns")
-                    Spacer()
-                    Text("\(appState.settings.gridColumns) per row")
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.secondary)
+            List {
+                ForEach(settings.sidebarItems) { item in
+                    row(for: item)
                 }
-                Slider(
-                    value: Binding(
-                        get: { Double(appState.settings.gridColumns) },
-                        set: { appState.settings.gridColumns = Int($0.rounded()) }
-                    ),
-                    in: Double(AppSettings.minGridColumns)...Double(AppSettings.maxGridColumns),
-                    step: 1
+                .onMove { source, destination in
+                    settings.sidebarItems.move(fromOffsets: source, toOffset: destination)
+                }
+            }
+            .listStyle(.bordered)
+
+            Picker(
+                "Default Page",
+                selection: Binding(
+                    get: { settings.resolvedDefaultPage },
+                    set: { settings.defaultPage = $0 }
                 )
+            ) {
+                ForEach(settings.enabledPages) { page in
+                    Label(page.title, systemImage: page.systemImage).tag(page)
+                }
+            }
+            .fixedSize()
+            Text("The page immac opens to.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(16)
+    }
+
+    @ViewBuilder
+    private func row(for item: SidebarItem) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "line.3.horizontal")
+                .foregroundStyle(.tertiary)
+            if let page = item.section {
+                Label(page.title, systemImage: page.systemImage)
+                    .opacity(item.isEnabled ? 1 : 0.4)
+                Spacer()
+                Toggle(
+                    page.title,
+                    isOn: Binding(
+                        get: { item.isEnabled },
+                        set: { setEnabled($0, page: page) }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                // The sidebar always needs at least one page
+                .disabled(item.isEnabled && settings.enabledPages.count == 1)
+            } else {
+                Text(item.group?.title ?? "")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
             }
         }
-        .formStyle(.grouped)
+        .padding(.vertical, 2)
+    }
+
+    private func setEnabled(_ enabled: Bool, page: SidebarSection) {
+        guard let index = settings.sidebarItems.firstIndex(where: { $0.section == page }) else { return }
+        settings.sidebarItems[index].isEnabled = enabled
+        if !enabled && appState.selectedSection == page {
+            appState.selectedSection = settings.resolvedDefaultPage
+        }
     }
 }
 

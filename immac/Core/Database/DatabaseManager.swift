@@ -185,8 +185,14 @@ final class DatabaseManager: Sendable {
     /// Upserts assets in a single WAL transaction, skipping stale rows when `updatedAt` is older than existing
     /// and never resurrecting deleted IDs that have a newer tombstone.
     func upsertAssets(_ incoming: [AssetRecord]) throws {
-        guard !incoming.isEmpty else { return }
-        try dbPool.write { db in
+        _ = try upsertAssetsNotingChanges(incoming)
+    }
+
+    /// Like `upsertAssets`, and returns what is different now.
+    func upsertAssetsNotingChanges(_ incoming: [AssetRecord]) throws -> SyncChanges {
+        guard !incoming.isEmpty else { return SyncChanges() }
+        return try dbPool.write { db in
+            var changes = SyncChanges()
             for record in incoming {
                 if let tombstone = try AssetTombstoneRecord.fetchOne(db, key: record.id) {
                     if let updatedDate = MediaFormatting.parseISODate(record.updatedAt),
@@ -196,14 +202,14 @@ final class DatabaseManager: Sendable {
                         continue
                     }
                 }
-                if let existing = try AssetRecord.fetchOne(db, key: record.id),
-                   let existingUpdated = existing.updatedAt,
+                let existing = try AssetRecord.fetchOne(db, key: record.id)
+                if let existingUpdated = existing?.updatedAt,
                    let incomingUpdated = record.updatedAt,
                    existingUpdated > incomingUpdated {
                     continue
                 }
                 var merged = record
-                if let existing = try AssetRecord.fetchOne(db, key: record.id) {
+                if let existing {
                     if merged.city == nil { merged.city = existing.city }
                     if merged.state == nil { merged.state = existing.state }
                     if merged.country == nil { merged.country = existing.country }
@@ -224,7 +230,9 @@ final class DatabaseManager: Sendable {
                     if merged.height <= 4 && existing.height > 4 { merged.height = existing.height }
                 }
                 try merged.save(db)
+                changes.note(merged, was: existing)
             }
+            return changes
         }
     }
 
@@ -303,6 +311,17 @@ final class DatabaseManager: Sendable {
         }
     }
 
+    func setAssetsVisibility(ids: [String], visibility: String) throws {
+        guard !ids.isEmpty else { return }
+        let placeholders = ids.map { _ in "?" }.joined(separator: ",")
+        try dbPool.write { db in
+            try db.execute(
+                sql: "UPDATE assets SET visibility = ? WHERE id IN (\(placeholders))",
+                arguments: StatementArguments([visibility] + ids)
+            )
+        }
+    }
+
     func setAssetsFavorite(ids: [String], isFavorite: Bool) throws {
         guard !ids.isEmpty else { return }
         let placeholders = ids.map { _ in "?" }.joined(separator: ",")
@@ -335,24 +354,32 @@ final class DatabaseManager: Sendable {
         }
     }
 
-    func upsertAlbumAssets(_ pairs: [AlbumAssetRecord]) throws {
-        guard !pairs.isEmpty else { return }
-        try dbPool.write { db in
-            for pair in pairs {
-                try pair.save(db)
+    /// Returns the albums that gained something.
+    func upsertAlbumAssets(_ pairs: [AlbumAssetRecord]) throws -> Set<String> {
+        guard !pairs.isEmpty else { return [] }
+        return try dbPool.write { db in
+            var changed: Set<String> = []
+            for pair in pairs where try !pair.exists(db) {
+                try pair.insert(db)
+                changed.insert(pair.albumId)
             }
+            return changed
         }
     }
 
-    func deleteAlbumAssets(_ pairs: [AlbumAssetRecord]) throws {
-        guard !pairs.isEmpty else { return }
-        try dbPool.write { db in
+    /// Returns the albums that lost something.
+    func deleteAlbumAssets(_ pairs: [AlbumAssetRecord]) throws -> Set<String> {
+        guard !pairs.isEmpty else { return [] }
+        return try dbPool.write { db in
+            var changed: Set<String> = []
             for pair in pairs {
                 try db.execute(
                     sql: "DELETE FROM album_assets WHERE albumId = ? AND assetId = ?",
                     arguments: [pair.albumId, pair.assetId]
                 )
+                if db.changesCount > 0 { changed.insert(pair.albumId) }
             }
+            return changed
         }
     }
 
@@ -496,6 +523,15 @@ final class DatabaseManager: Sendable {
                 WHERE isTrashed = 0 AND LOWER(visibility) = 'timeline'
                 ORDER BY localDateTime DESC, id ASC
                 """
+            )
+        }
+    }
+
+    func fetchArchivedAssets() throws -> [AssetRecord] {
+        try dbPool.read { db in
+            try AssetRecord.fetchAll(
+                db,
+                sql: "SELECT * FROM assets WHERE isTrashed = 0 AND LOWER(visibility) = 'archive' ORDER BY localDateTime DESC, id ASC"
             )
         }
     }

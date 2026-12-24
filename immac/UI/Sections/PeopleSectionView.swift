@@ -3,7 +3,8 @@ import SwiftUI
 struct PeopleSectionView: View {
     @Bindable var appState: AppState
     @State private var selectedPerson: PersonDTO?
-    @State private var personAssets: [AssetRecord] = []
+    @State private var loadedAssets: [AssetRecord] = []
+    private var personAssets: [AssetRecord] { appState.current(loadedAssets) }
     @State private var renameText = ""
     @State private var isMerging = false
     @State private var mergeSelection: Set<String> = []
@@ -18,7 +19,7 @@ struct PeopleSectionView: View {
                     HStack(spacing: 12) {
                         Button {
                             selectedPerson = nil
-                            personAssets = []
+                            loadedAssets = []
                         } label: {
                             Label("People", systemImage: "chevron.left")
                         }
@@ -45,7 +46,7 @@ struct PeopleSectionView: View {
                     if isLoading {
                         ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if personAssets.isEmpty {
-                        ContentUnavailableView("No Photos Found", systemImage: "person.crop.circle")
+                        EmptyPageView("No Photos")
                     } else {
                         PhotoGridCollectionView(
                             assets: personAssets,
@@ -64,7 +65,7 @@ struct PeopleSectionView: View {
                                 appState.openViewer(assets: personAssets, selectedAssetId: asset.id, sourceRect: rect)
                             },
                             onToggleStack: { _ in },
-                            onToggleFavorite: { ids in Task { await appState.toggleFavorite(ids: ids) } },
+                            onToggleFavorite: { assets in Task { await appState.toggleFavorite(assets) } },
                             onDeleteOrTrash: { ids in Task { await appState.moveToTrash(ids: ids) } },
                             onRestore: { _ in },
                             onCopyAssets: { SharingHelper.copyAssetsToPasteboard($0, apiClient: appState.apiClient, appState: appState) },
@@ -73,7 +74,8 @@ struct PeopleSectionView: View {
                             onAddToAlbum: { _ in appState.showAddToAlbumSheet = true },
                             onTagAssets: { _ in appState.showTagSheet = true },
                             onScrollChanged: { _, _, _, _ in },
-                            onLayoutUpdated: { _ in }
+                            onLayoutUpdated: { _ in },
+                            onMoveTo: appState.moveHandler
                         )
                     }
                 }
@@ -105,7 +107,7 @@ struct PeopleSectionView: View {
                         }
 
                         if appState.people.isEmpty {
-                            ContentUnavailableView("No People", systemImage: "person.crop.circle", description: Text("Recognized faces from your Immich server will appear here."))
+                            EmptyPageView("No People")
                                 .padding(.top, 60)
                         } else {
                             LazyVGrid(columns: columns, spacing: 20) {
@@ -138,7 +140,7 @@ struct PeopleSectionView: View {
                                                 mergeSelection.insert(person.id)
                                             }
                                         } else {
-                                            Task { await openPerson(person) }
+                                            openPerson(person)
                                         }
                                     }
                                 }
@@ -149,6 +151,15 @@ struct PeopleSectionView: View {
                 }
             }
         }
+        .task(id: selectedPerson?.id) {
+            guard let id = selectedPerson?.id else { return }
+            await appState.loadAndFollow { changes in
+                changes.hasPeople || !changes.added.isEmpty || !changes.restored.isEmpty
+                    || loadedAssets.contains { changes.updated.contains($0.id) }
+            } load: { isQuiet in
+                try await loadAssets(ofPerson: id, isQuiet: isQuiet)
+            }
+        }
         .task {
             if let resp = try? await appState.apiClient.fetchPeople(withHidden: false) {
                 appState.people = resp.people
@@ -156,19 +167,25 @@ struct PeopleSectionView: View {
         }
     }
 
-    private func openPerson(_ person: PersonDTO) async {
+    private func openPerson(_ person: PersonDTO) {
         selectedPerson = person
         renameText = person.name
         isLoading = true
-        defer { isLoading = false }
-        if let buckets = try? await appState.apiClient.fetchTimelineBuckets(size: "MONTH", personId: person.id) {
-            var all: [AssetRecord] = []
-            for bucket in buckets {
-                if let payload = try? await appState.apiClient.fetchTimelineBucket(timeBucket: bucket.timeBucket, size: "MONTH", personId: person.id) {
-                    all.append(contentsOf: payload.normalizedAssets(timeBucket: bucket.timeBucket).map { AssetRecord(from: $0) })
-                }
+    }
+
+    private func loadAssets(ofPerson id: String, isQuiet: Bool) async throws {
+        do {
+            let assets = try await appState.apiClient.fetchAssets(personId: id)
+                .map { AssetRecord(from: $0) }.sorted { $0.localDateTime > $1.localDateTime }
+            guard selectedPerson?.id == id, !Task.isCancelled else { return }
+            if assets != loadedAssets { loadedAssets = assets }
+            isLoading = false
+        } catch {
+            if !Task.isCancelled {
+                isLoading = false
+                if !isQuiet { appState.showToast("Couldn't load photos: \(error.localizedDescription)") }
             }
-            personAssets = all.sorted { $0.localDateTime > $1.localDateTime }
+            throw error
         }
     }
 

@@ -2,37 +2,86 @@ import SwiftUI
 
 struct SidebarView: View {
     @Bindable var appState: AppState
+    @Environment(\.openSettings) private var openSettings
 
-    private let primarySections: [SidebarSection] = [.library, .albums, .favorites, .shared, .trash]
-    private let utilitySections: [SidebarSection] = [.people, .places, .memories, .tags, .duplicates, .lockedFolder]
+    private struct PageGroup: Identifiable {
+        let group: SidebarGroup?
+        var pages: [SidebarSection] = []
+        var id: String { group?.rawValue ?? "top" }
+    }
+
+    /// Enabled pages in the order set in Settings, split at each group heading. Groups with no pages are left out.
+    private var pageGroups: [PageGroup] {
+        var groups = [PageGroup(group: nil)]
+        for item in appState.settings.sidebarItems {
+            if let group = item.group {
+                groups.append(PageGroup(group: group))
+            } else if item.isEnabled, let page = item.section {
+                groups[groups.count - 1].pages.append(page)
+            }
+        }
+        return groups.filter { !$0.pages.isEmpty }
+    }
+
+    private var missingFolders: [WatchedFolder] {
+        appState.settings.watchedFolders.filter { appState.missingWatchedFolders.contains($0.id) }
+    }
 
     var body: some View {
         List(selection: $appState.selectedSection) {
-            Section {
-                ForEach(primarySections) { section in
-                    Label(section.title, systemImage: section.systemImage)
-                        .tag(section)
-                }
-            }
-
-            Section {
-                DisclosureGroup("Explore", isExpanded: $appState.utilitiesExpanded) {
-                    ForEach(utilitySections) { section in
-                        Label(section.title, systemImage: section.systemImage)
-                            .tag(section)
+            ForEach(pageGroups) { pageGroup in
+                Section {
+                    if let group = pageGroup.group {
+                        DisclosureGroup(group.title, isExpanded: expansion(of: group)) {
+                            rows(for: pageGroup.pages)
+                        }
+                    } else {
+                        rows(for: pageGroup.pages)
                     }
                 }
             }
         }
         .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            StorageBarView(
-                summary: appState.storageSummary,
-                isLoading: appState.isLoadingStorage
-            )
+        // A bar rather than an inset, so pages fade out behind it instead of showing through the text
+        .safeAreaBar(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                if !missingFolders.isEmpty {
+                    MissingFoldersView(folders: missingFolders) { ids in
+                        appState.settingsTab = .folder
+                        appState.selectedWatchedFolders = ids
+                        openSettings()
+                    }
+                    .transition(.opacity)
+                }
+                StorageBarView(
+                    summary: appState.storageSummary,
+                    isLoading: appState.isLoadingStorage
+                )
+            }
+            .animation(.easeInOut(duration: 0.25), value: missingFolders)
             .padding(.horizontal, 6)
             .padding(.bottom, 6)
         }
         .navigationSplitViewColumnWidth(min: 200, ideal: 225, max: 280)
+    }
+
+    private func rows(for pages: [SidebarSection]) -> some View {
+        ForEach(pages) { page in
+            Label(page.title, systemImage: page.systemImage)
+                .tag(page)
+        }
+    }
+
+    private func expansion(of group: SidebarGroup) -> Binding<Bool> {
+        Binding(
+            get: { appState.expandedSidebarGroups.contains(group) },
+            set: { isExpanded in
+                if isExpanded {
+                    appState.expandedSidebarGroups.insert(group)
+                } else {
+                    appState.expandedSidebarGroups.remove(group)
+                }
+            }
+        )
     }
 }

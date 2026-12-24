@@ -24,11 +24,7 @@ struct DuplicatesSectionView: View {
                 if isLoading {
                     ProgressView().frame(maxWidth: .infinity).padding(.top, 40)
                 } else if groups.isEmpty {
-                    ContentUnavailableView(
-                        "No Duplicates Found",
-                        systemImage: "checkmark.seal",
-                        description: Text("Your Immich library has no pending duplicate groups.")
-                    )
+                    EmptyPageView("No Duplicates")
                     .padding(.top, 60)
                 } else {
                     ForEach(groups) { group in
@@ -101,9 +97,8 @@ struct DuplicatesSectionView: View {
     private func resolve(group: DuplicateGroupDTO) async {
         guard let keepId = selectedKeepIds[group.id] ?? group.assets.first?.id else { return }
         let trashIds = group.assets.map(\.id).filter { $0 != keepId }
-        if !trashIds.isEmpty {
-            await appState.moveToTrash(ids: trashIds, force: false)
-        }
+        // When the server refuses, the group stays so it can be tried again
+        if !trashIds.isEmpty, await !appState.moveToTrash(ids: trashIds, force: false) { return }
         try? await appState.apiClient.deleteDuplicateGroup(id: group.duplicateId)
         groups.removeAll { $0.id == group.id }
         appState.showToast("Kept 1 item and trashed \(trashIds.count)")

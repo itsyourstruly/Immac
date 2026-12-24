@@ -20,6 +20,7 @@ struct MainWindowView: View {
         ZStack {
             NavigationSplitView {
                 SidebarView(appState: appState)
+                    .disabled(appState.photoEditor != nil)
             } detail: {
                 ZStack(alignment: .top) {
                     VStack(spacing: 0) {
@@ -54,7 +55,7 @@ struct MainWindowView: View {
             }
             .onChange(of: appState.searchQuery) { _, newValue in
                 if newValue.isEmpty && appState.searchQueryOrFiltersEmpty {
-                    appState.searchResults = []
+                    appState.resetSearchResults()
                 }
             }
             .toolbar {
@@ -88,13 +89,13 @@ struct MainWindowView: View {
 
                     ToolbarItem(placement: .primaryAction) {
                         Button {
-                            Task { await appState.toggleFavorite(ids: [asset.id]) }
+                            Task { await appState.toggleFavorite([asset]) }
                         } label: {
                             Image(systemName: asset.isFavorite ? "heart.fill" : "heart")
                                 .foregroundStyle(asset.isFavorite ? .red : .primary)
                         }
                         .help("Favorite (F)")
-                        .disabled(!appState.capabilities.canUpdate)
+                        .disabled(!appState.capabilities.canUpdate || appState.photoEditor != nil)
                     }
                     .sharedBackgroundVisibility(.hidden)
 
@@ -105,6 +106,7 @@ struct MainWindowView: View {
                             Image(systemName: "square.and.arrow.up")
                         }
                         .help("Share")
+                        .disabled(appState.photoEditor != nil)
                         .background(AnchorViewProbe { viewerShareAnchor = $0 })
                     }
                     .sharedBackgroundVisibility(.hidden)
@@ -116,7 +118,7 @@ struct MainWindowView: View {
                             Image(systemName: "arrow.down.circle")
                         }
                         .help("Download")
-                        .disabled(!appState.capabilities.canDownload)
+                        .disabled(!appState.capabilities.canDownload || appState.photoEditor != nil)
                         .popover(isPresented: $showViewerDownloadPopover, arrowEdge: .bottom) {
                             DownloadFormatPopover(
                                 onArchive: {
@@ -132,16 +134,18 @@ struct MainWindowView: View {
                     }
                     .sharedBackgroundVisibility(.hidden)
 
-                    ToolbarItem(placement: .primaryAction) {
-                        Button(role: .destructive) {
-                            Task { await appState.moveToTrash(ids: [asset.id]) }
-                        } label: {
-                            Image(systemName: "trash")
+                    if appState.canEditPhoto(asset) {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button {
+                                appState.togglePhotoEditor()
+                            } label: {
+                                Image(systemName: "slider.horizontal.3")
+                                    .foregroundStyle(appState.photoEditor != nil ? Color.accentColor : .primary)
+                            }
+                            .help("Edit")
                         }
-                        .help("Move to Trash (Delete)")
-                        .disabled(!appState.capabilities.canDelete)
+                        .sharedBackgroundVisibility(.hidden)
                     }
-                    .sharedBackgroundVisibility(.hidden)
 
                     ToolbarItem(placement: .primaryAction) {
                         Button {
@@ -153,15 +157,26 @@ struct MainWindowView: View {
                                 .foregroundStyle(appState.showInspector ? Color.accentColor : .primary)
                         }
                         .help("Info Inspector (I)")
+                        .disabled(appState.photoEditor != nil)
+                    }
+                    .sharedBackgroundVisibility(.hidden)
+
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(role: .destructive) {
+                            Task { await appState.moveToTrash(ids: [asset.id]) }
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .help("Move to Trash (Delete)")
+                        .disabled(!appState.capabilities.canDelete || appState.photoEditor != nil || appState.isBeingRemoved(asset.id))
                     }
                     .sharedBackgroundVisibility(.hidden)
                 } else {
                     ToolbarItem(placement: .primaryAction) {
                         Button {
-                            Task { await appState.performDeltaSync() }
+                            Task { await appState.syncNow() }
                         } label: {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                                .symbolEffect(.rotate, isActive: appState.isSyncing)
+                            SyncIcon(activity: appState.syncState)
                         }
                         .help("Sync Library (⌘R)")
                     }
@@ -172,7 +187,13 @@ struct MainWindowView: View {
                             dropState: appState.dropState,
                             uploadManager: appState.uploadManager,
                             isPopoverPresented: $appState.showUploadPopover,
-                            isDisabled: !appState.capabilities.canUpload
+                            isDisabled: !appState.capabilities.canUpload,
+                            onRestore: { itemId, assetId in
+                                Task { await appState.restoreSkippedUpload(itemId: itemId, assetId: assetId) }
+                            },
+                            onShowInLibrary: { assetId in
+                                Task { await appState.showInLibrary(assetId: assetId) }
+                            }
                         )
                     }
                     .sharedBackgroundVisibility(.hidden)
@@ -254,6 +275,22 @@ struct MainWindowView: View {
                 Task { await appState.refreshTrashFromServer() }
             }
         }
+        .confirmationDialog(
+            "Move \(appState.pendingLockIds.count) item\(appState.pendingLockIds.count == 1 ? "" : "s") to the Locked Folder?",
+            isPresented: Binding(
+                get: { !appState.pendingLockIds.isEmpty },
+                set: { if !$0 { appState.pendingLockIds = [] } }
+            ),
+            titleVisibility: .visible,
+            presenting: appState.pendingLockIds
+        ) { ids in
+            Button("Move to Locked Folder") {
+                Task { await appState.moveAssets(ids: ids, to: .locked) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Immich removes locked items from every album. Moving them back later doesn't restore those albums.")
+        }
         .sheet(isPresented: $appState.showAddToAlbumSheet) {
             AddToAlbumPickerSheet(appState: appState, assetIds: Array(appState.selectedAssetIds))
         }
@@ -266,7 +303,7 @@ struct MainWindowView: View {
     @ViewBuilder
     private var detailContent: some View {
         if appState.isSearchActive && !appState.searchQueryOrFiltersEmpty {
-            gridWithOverlay(assets: appState.searchResults, isTrash: false)
+            gridWithOverlay(assets: appState.activeDisplayedGridAssets, isTrash: false, isSearch: true)
         } else {
             switch appState.selectedSection {
             case .library, .favorites:
@@ -275,6 +312,8 @@ struct MainWindowView: View {
                 AlbumsSectionView(appState: appState)
             case .shared:
                 SharedSectionView(appState: appState)
+            case .archive:
+                ArchiveSectionView(appState: appState)
             case .trash:
                 TrashSectionView(appState: appState)
             case .people:
@@ -293,23 +332,24 @@ struct MainWindowView: View {
         }
     }
 
-    private func gridWithOverlay(assets: [AssetRecord], isTrash: Bool) -> some View {
+    private func emptyTitle(isTrash: Bool, isSearch: Bool) -> String {
+        if isSearch { return appState.isSearching ? "Searching…" : "No Results" }
+        if isTrash { return "Trash is Empty" }
+        if appState.isSyncing { return "Syncing Library…" }
+        if !appState.settings.showImagesInLibrary && !appState.settings.showVideosInLibrary {
+            return "Images and Videos are Hidden"
+        }
+        return appState.selectedSection == .favorites ? "No Favorites" : "Library is Empty"
+    }
+
+    private func gridWithOverlay(assets: [AssetRecord], isTrash: Bool, isSearch: Bool = false) -> some View {
         ZStack(alignment: .bottom) {
             if assets.isEmpty {
-                let bothHidden = !isTrash && !appState.isSearchActive && !appState.settings.showImagesInLibrary && !appState.settings.showVideosInLibrary
-                ContentUnavailableView(
-                    appState.isSyncing ? "Syncing Library…" : (isTrash ? "Trash is Empty" : (bothHidden ? "All Media Hidden" : "No Media Yet")),
-                    systemImage: isTrash ? "trash" : (bothHidden ? "eye.slash" : "photo.on.rectangle.angled"),
-                    description: Text(
-                        appState.isSyncing
-                            ? "Fetching metadata index from your Immich server."
-                            : (bothHidden ? "Enable Images or Videos in the top-left View Options menu." : "Click Sync or upload media to get started.")
-                    )
-                )
+                EmptyPageView(emptyTitle(isTrash: isTrash, isSearch: isSearch))
             } else {
                 PhotoGridCollectionView(
                     assets: assets,
-                    groupByMonth: appState.settings.groupByMonth && !isTrash,
+                    groupByMonth: appState.settings.groupByMonth && !isTrash && !(isSearch && appState.searchResultsAreRanked),
                     targetRowHeight: CGFloat(appState.settings.gridRowHeight),
                     matchAspect: appState.settings.matchAspectRatio,
                     targetColumns: appState.settings.gridColumns,
@@ -326,8 +366,8 @@ struct MainWindowView: View {
                     onToggleStack: { stackId in
                         appState.toggleStackExpanded(stackId)
                     },
-                    onToggleFavorite: { ids in
-                        Task { await appState.toggleFavorite(ids: ids) }
+                    onToggleFavorite: { assets in
+                        Task { await appState.toggleFavorite(assets) }
                     },
                     onDeleteOrTrash: { ids in
                         Task { await appState.moveToTrash(ids: ids, force: isTrash) }
@@ -355,14 +395,18 @@ struct MainWindowView: View {
                         totalContentHeight = total
                         viewportHeight = vp
                         isGridScrolling = scrolling
+                        if isSearch {
+                            appState.searchResultsScrolled(y: y, total: total, viewport: vp)
+                        }
                     },
                     onLayoutUpdated: { result in
                         currentLayout = result
                         totalContentHeight = result.totalHeight
                     },
                     dragExportProvider: { asset in
-                        SharingHelper.makeFilePromiseProvider(for: asset, apiClient: appState.apiClient)
-                    }
+                        SharingHelper.makeFilePromiseProvider(for: asset, appState: appState)
+                    },
+                    onMoveTo: appState.moveHandler
                 )
 
                 DateScrollbarOverlay(
@@ -385,7 +429,8 @@ struct MainWindowView: View {
                     canUpdate: appState.capabilities.canUpdate,
                     canDownload: appState.capabilities.canDownload,
                     onFavorite: {
-                        Task { await appState.toggleFavorite(ids: Array(appState.selectedAssetIds)) }
+                        let selected = assets.filter { appState.selectedAssetIds.contains($0.id) }
+                        Task { await appState.toggleFavorite(selected) }
                     },
                     onAddToAlbum: { appState.showAddToAlbumSheet = true },
                     onTag: { appState.showTagSheet = true },
@@ -453,6 +498,8 @@ private struct UploadToolbarButton: View {
     let uploadManager: UploadManager
     @Binding var isPopoverPresented: Bool
     let isDisabled: Bool
+    let onRestore: (UUID, String) -> Void
+    let onShowInLibrary: (String) -> Void
 
     var body: some View {
         Button {
@@ -474,7 +521,9 @@ private struct UploadToolbarButton: View {
                 onSelectMedia: {
                     isPopoverPresented = false
                     uploadManager.openUploadPanel()
-                }
+                },
+                onRestore: onRestore,
+                onShowInLibrary: onShowInLibrary
             )
         }
     }
@@ -574,6 +623,12 @@ private struct GridViewOptionsPopover: View {
 
                 Toggle(isOn: $settings.matchAspectRatio) {
                     Label("Match Aspect", systemImage: "aspectratio")
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
+                Toggle(isOn: $settings.groupByMonth) {
+                    Label("Show Months", systemImage: "calendar")
                 }
                 .toggleStyle(.switch)
                 .controlSize(.small)

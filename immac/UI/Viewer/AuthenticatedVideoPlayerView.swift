@@ -12,6 +12,8 @@ struct AuthenticatedVideoPlayerView: View {
     var autoPlayDelay: TimeInterval = 0.25
     @Binding var togglePlayTrigger: Int
     @Binding var shuttleCommand: VideoShuttleCommand?
+    /// While set, the editor plays the video and this one waits underneath.
+    var editor: PhotoEditSession?
 
     @State private var player: AVPlayer?
     @State private var isPlaying: Bool = false
@@ -69,7 +71,7 @@ struct AuthenticatedVideoPlayerView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            if loadError == nil {
+            if loadError == nil && editor == nil {
                 slimPlaybackBar
                     .padding(.horizontal, 24)
                     .padding(.bottom, 18)
@@ -92,6 +94,13 @@ struct AuthenticatedVideoPlayerView: View {
         }
         .onDisappear {
             tearDownPlayer()
+        }
+        .onChange(of: editor != nil) { _, isEditing in
+            guard isEditing else { return }
+            userInteractedWithPlayback = true
+            autoPlayTask?.cancel()
+            player?.pause()
+            editor?.startTime = player.map { $0.currentTime().seconds }.flatMap { $0.isFinite ? $0 : nil } ?? 0
         }
         .onChange(of: togglePlayTrigger) { _, _ in
             userInteractedWithPlayback = true

@@ -4,17 +4,82 @@ struct SyncResult: Sendable {
     let usedFallback: Bool
     let assetsProcessed: Int
     let syncedAt: Date
+    var changes = SyncChanges()
+}
+
+/// What is different after a sync. Changes this Mac made itself are already in the database, so they don't count.
+struct SyncChanges: Sendable, Equatable {
+    /// Where photos are now that went somewhere, came back or became a favorite, or stopped being one.
+    var assets: [String: AssetChange] = [:]
+    var added: Set<String> = []
+    /// Back from the Trash or the Locked Folder.
+    var restored: Set<String> = []
+    /// Look different or have another date.
+    var updated: Set<String> = []
+    /// Albums that photos were added to or removed from.
+    var albums: Set<String> = []
+    var hasAlbumEdits = false
+    var hasPeople = false
+    var hasMemories = false
+    /// Places, tags and other details.
+    var hasDetails = false
+    /// Something changed, but the server didn't say what.
+    var isUnknown = false
+
+    var isEmpty: Bool { self == SyncChanges() }
+
+    mutating func note(_ asset: AssetRecord, was old: AssetRecord?) {
+        let id = asset.id, place = asset.place, oldPlace = old?.place
+        if place != oldPlace || asset.isFavorite != old?.isFavorite {
+            if old == nil, place.isShown {
+                added.insert(id)
+            } else {
+                assets[id] = AssetChange(place: place, isFavorite: asset.isFavorite)
+            }
+            if place.isShown, let oldPlace, !oldPlace.isShown { restored.insert(id) }
+        }
+        if let old, place.isShown || place == .locked,
+           asset.thumbhash != old.thumbhash || asset.localDateTime != old.localDateTime
+            || asset.width != old.width || asset.height != old.height || asset.duration != old.duration {
+            updated.insert(id)
+        }
+    }
+
+    mutating func merge(_ other: SyncChanges) {
+        assets.merge(other.assets) { $1 }
+        added.formUnion(other.added)
+        restored.formUnion(other.restored)
+        updated.formUnion(other.updated)
+    }
+}
+
+private extension AssetChange.Place {
+    var isShown: Bool { self == .library || self == .archive }
+}
+
+private extension AssetRecord {
+    var place: AssetChange.Place {
+        if isTrashed { return .trash }
+        switch visibility.lowercased() {
+        case "archive": return .archive
+        case "locked": return .locked
+        case "hidden": return .deleted // The video part of a Live Photo isn't shown anywhere
+        default: return .library
+        }
+    }
 }
 
 actor SyncEngine {
-    /// Bump whenever the sync decoder schema expands (e.g. numeric video durations in SyncAssetV2)
+    /// Bump whenever the sync decoder schema or requested types change (e.g. numeric video durations in SyncAssetV2)
     /// so clients with previously-acked checkpoints automatically run one clean full resync.
-    private static let syncSchemaVersion = "2"
+    private static let syncSchemaVersion = "3"
 
     private let api: ImmichAPIClient
     private let db: DatabaseManager
     private let decoder = JSONDecoder()
     private var isSyncing = false
+    /// Kept until a sync finishes, since the server doesn't repeat what a failed one already saved.
+    private var changes = SyncChanges()
 
     init(api: ImmichAPIClient, db: DatabaseManager) {
         self.api = api
@@ -39,36 +104,42 @@ actor SyncEngine {
         }
 
         do {
-            let processed = try await runSyncV2Stream(types: SyncStreamRequest.v2Types, reset: effectiveReset)
-            let now = Date()
-            try? db.setMetadata(key: "lastSyncedAt", value: String(now.timeIntervalSince1970))
-            try? db.setMetadata(key: "syncSchemaVersion", value: Self.syncSchemaVersion)
-            return SyncResult(usedFallback: false, assetsProcessed: processed, syncedAt: now)
+            let processed = try await runSync(types: SyncStreamRequest.modernTypes, reset: effectiveReset)
+            return finishSync(usedFallback: false, assetsProcessed: processed)
         } catch let apiError as ImmichAPIError {
             switch apiError {
             case .forbidden, .notFound, .httpError(statusCode: 400, _), .httpError(statusCode: 405, _), .httpError(statusCode: 501, _):
-                // Try legacy v1 sync types once if v2 was rejected, otherwise fall back to timeline buckets.
+                // Immich v2 rejects the modern types, so try its own once, otherwise fall back to timeline buckets.
                 if case .httpError(statusCode: 400, _) = apiError,
-                   let v1Processed = try? await runSyncV2Stream(types: SyncStreamRequest.defaultTypes, reset: effectiveReset) {
-                    let now = Date()
-                    try? db.setMetadata(key: "lastSyncedAt", value: String(now.timeIntervalSince1970))
-                    try? db.setMetadata(key: "syncSchemaVersion", value: Self.syncSchemaVersion)
-                    return SyncResult(usedFallback: false, assetsProcessed: v1Processed, syncedAt: now)
+                   let v1Processed = try? await runSync(types: SyncStreamRequest.legacyTypes, reset: effectiveReset) {
+                    return finishSync(usedFallback: false, assetsProcessed: v1Processed)
                 }
                 let processed = try await runTimelineBucketFallback(forceRefresh: effectiveReset)
-                let now = Date()
-                try? db.setMetadata(key: "lastSyncedAt", value: String(now.timeIntervalSince1970))
-                try? db.setMetadata(key: "syncSchemaVersion", value: Self.syncSchemaVersion)
-                return SyncResult(usedFallback: true, assetsProcessed: processed, syncedAt: now)
+                return finishSync(usedFallback: true, assetsProcessed: processed)
             default:
                 throw apiError
             }
         }
     }
 
+    private func finishSync(usedFallback: Bool, assetsProcessed: Int) -> SyncResult {
+        let now = Date()
+        try? db.setMetadata(key: "lastSyncedAt", value: String(now.timeIntervalSince1970))
+        try? db.setMetadata(key: "syncSchemaVersion", value: Self.syncSchemaVersion)
+        defer { changes = SyncChanges() }
+        return SyncResult(usedFallback: usedFallback, assetsProcessed: assetsProcessed, syncedAt: now, changes: changes)
+    }
+
     // MARK: - Primary: Sync v2 NDJSON Stream
 
-    private func runSyncV2Stream(types: [String], reset: Bool) async throws -> Int {
+    /// When the server asks for a reset it sends only that event, so stream once more to refill the cleared database.
+    private func runSync(types: [String], reset: Bool) async throws -> Int {
+        let first = try await runSyncV2Stream(types: types, reset: reset)
+        guard first.serverRequestedReset else { return first.assets }
+        return try await runSyncV2Stream(types: types, reset: false).assets
+    }
+
+    private func runSyncV2Stream(types: [String], reset: Bool) async throws -> (assets: Int, serverRequestedReset: Bool) {
         let (bytes, _) = try await api.syncStream(types: types, reset: reset)
 
         var pendingAssets: [AssetRecord] = []
@@ -88,43 +159,50 @@ actor SyncEngine {
         var pendingPartners: [PartnerRecord] = []
         var pendingAcks: [String] = []
         var totalAssets = 0
+        var serverRequestedReset = false
 
         func flush() throws {
             if !pendingAssets.isEmpty {
-                try db.upsertAssets(pendingAssets)
+                changes.merge(try db.upsertAssetsNotingChanges(pendingAssets))
                 totalAssets += pendingAssets.count
                 pendingAssets.removeAll(keepingCapacity: true)
             }
             if !pendingExifs.isEmpty {
                 try db.applyExifUpdates(pendingExifs)
+                changes.hasDetails = true
                 pendingExifs.removeAll(keepingCapacity: true)
             }
             if !pendingAssetDeletes.isEmpty {
                 try db.deleteAssets(ids: pendingAssetDeletes, recordTombstone: true)
+                for id in pendingAssetDeletes { changes.assets[id] = AssetChange(place: .deleted) }
                 pendingAssetDeletes.removeAll(keepingCapacity: true)
             }
             if !pendingAlbums.isEmpty {
                 try db.upsertAlbums(pendingAlbums)
+                changes.hasAlbumEdits = true
                 pendingAlbums.removeAll(keepingCapacity: true)
             }
             if !pendingAlbumDeletes.isEmpty {
                 try db.deleteAlbums(ids: pendingAlbumDeletes)
+                changes.hasAlbumEdits = true
                 pendingAlbumDeletes.removeAll(keepingCapacity: true)
             }
             if !pendingAlbumAssets.isEmpty {
-                try db.upsertAlbumAssets(pendingAlbumAssets)
+                changes.albums.formUnion(try db.upsertAlbumAssets(pendingAlbumAssets))
                 pendingAlbumAssets.removeAll(keepingCapacity: true)
             }
             if !pendingAlbumAssetDeletes.isEmpty {
-                try db.deleteAlbumAssets(pendingAlbumAssetDeletes)
+                changes.albums.formUnion(try db.deleteAlbumAssets(pendingAlbumAssetDeletes))
                 pendingAlbumAssetDeletes.removeAll(keepingCapacity: true)
             }
             if !pendingPeople.isEmpty {
                 try db.upsertPeople(pendingPeople)
+                changes.hasPeople = true
                 pendingPeople.removeAll(keepingCapacity: true)
             }
             if !pendingPersonDeletes.isEmpty {
                 try db.deletePeople(ids: pendingPersonDeletes)
+                changes.hasPeople = true
                 pendingPersonDeletes.removeAll(keepingCapacity: true)
             }
             if !pendingMemories.isEmpty {
@@ -166,6 +244,8 @@ actor SyncEngine {
 
             if typeStr == "SyncResetV1" {
                 try db.clearAllData()
+                changes.isUnknown = true
+                serverRequestedReset = true
                 if let ack, !ack.isEmpty { pendingAcks.append(ack) }
                 continue
             }
@@ -238,10 +318,11 @@ actor SyncEngine {
                     }
                 case "PersonDeletesV1", "PersonDeleteV1":
                     if let dto = try? decoder.decode(SyncDeleteDTO.self, from: payloadData),
-                       let id = dto.id {
+                       let id = dto.personId ?? dto.id {
                         pendingPersonDeletes.append(id)
                     }
                 case "MemoriesV1", "MemoryV1":
+                    changes.hasMemories = true
                     if let dto = try? decoder.decode(SyncMemoryV1DTO.self, from: payloadData),
                        let memoryAt = dto.memoryAt {
                         pendingMemories.append(
@@ -259,11 +340,15 @@ actor SyncEngine {
                         )
                     }
                 case "MemoryDeletesV1", "MemoryDeleteV1":
+                    changes.hasMemories = true
                     if let dto = try? decoder.decode(SyncDeleteDTO.self, from: payloadData),
                        let id = dto.memoryId ?? dto.id {
                         pendingMemoryDeletes.append(id)
                     }
-                case "MemoryAssetsV1", "MemoryAssetV1":
+                case "MemoryToAssetDeleteV1":
+                    changes.hasMemories = true
+                case "MemoryAssetsV1", "MemoryAssetV1", "MemoryToAssetV1":
+                    changes.hasMemories = true
                     if let dto = try? decoder.decode(SyncMemoryAssetV1DTO.self, from: payloadData) {
                         pendingMemoryAssets.append(MemoryAssetRecord(memoryId: dto.memoryId, assetId: dto.assetId))
                     }
@@ -273,7 +358,7 @@ actor SyncEngine {
                     }
                 case "StackDeletesV1", "StackDeleteV1":
                     if let dto = try? decoder.decode(SyncDeleteDTO.self, from: payloadData),
-                       let id = dto.id {
+                       let id = dto.stackId ?? dto.id {
                         pendingStackDeletes.append(id)
                     }
                 case "PartnersV1", "PartnerV1":
@@ -311,7 +396,7 @@ actor SyncEngine {
         if !pendingAcks.isEmpty {
             try await api.sendSyncAcks(pendingAcks)
         }
-        return totalAssets
+        return (totalAssets, serverRequestedReset)
     }
 
     // MARK: - Fallback: Timeline Bucket Count Diff
@@ -360,11 +445,13 @@ actor SyncEngine {
             let records = dtos.map { AssetRecord(from: $0) }
             try db.replaceAssetsForMonth(monthKey: key, with: records)
             totalProcessed += records.count
+            changes.isUnknown = true
         }
 
         // Remove any local months that vanished remotely
         for localKey in localCounts.keys where !remoteKeys.contains(localKey) {
             try db.replaceAssetsForMonth(monthKey: localKey, with: [])
+            changes.isUnknown = true
         }
 
         return totalProcessed

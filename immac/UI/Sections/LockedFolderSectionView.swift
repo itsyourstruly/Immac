@@ -4,8 +4,10 @@ struct LockedFolderSectionView: View {
     @Bindable var appState: AppState
     @State private var isUnlocked = false
     @State private var pinCode = ""
-    @State private var lockedAssets: [AssetRecord] = []
+    @State private var loadedAssets: [AssetRecord] = []
+    private var lockedAssets: [AssetRecord] { appState.current(loadedAssets, in: [.locked]) }
     @State private var isBusy = false
+    @State private var isLoading = false
     @State private var errorMessage: String?
 
     var body: some View {
@@ -27,12 +29,10 @@ struct LockedFolderSectionView: View {
                     .padding(14)
                     Divider()
 
-                    if lockedAssets.isEmpty {
-                        ContentUnavailableView(
-                            "Locked Folder is Empty",
-                            systemImage: "lock.rectangle",
-                            description: Text("Assets moved into your Locked Folder appear here.")
-                        )
+                    if isLoading {
+                        ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if lockedAssets.isEmpty {
+                        EmptyPageView("Locked Folder is Empty")
                     } else {
                         PhotoGridCollectionView(
                             assets: lockedAssets,
@@ -51,7 +51,7 @@ struct LockedFolderSectionView: View {
                                 appState.openViewer(assets: lockedAssets, selectedAssetId: asset.id, sourceRect: rect)
                             },
                             onToggleStack: { _ in },
-                            onToggleFavorite: { ids in Task { await appState.toggleFavorite(ids: ids) } },
+                            onToggleFavorite: { assets in Task { await appState.toggleFavorite(assets) } },
                             onDeleteOrTrash: { ids in Task { await appState.moveToTrash(ids: ids) } },
                             onRestore: { _ in },
                             onCopyAssets: { SharingHelper.copyAssetsToPasteboard($0, apiClient: appState.apiClient, appState: appState) },
@@ -60,7 +60,8 @@ struct LockedFolderSectionView: View {
                             onAddToAlbum: { _ in },
                             onTagAssets: { _ in },
                             onScrollChanged: { _, _, _, _ in },
-                            onLayoutUpdated: { _ in }
+                            onLayoutUpdated: { _ in },
+                            onMoveTo: appState.moveHandler
                         )
                     }
                 }
@@ -101,6 +102,14 @@ struct LockedFolderSectionView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .task(id: isUnlocked) {
+            guard isUnlocked else { return }
+            await appState.loadAndFollow { changes in
+                changes.assets.values.contains { $0.place == .locked } || loadedAssets.contains { changes.updated.contains($0.id) }
+            } load: { isQuiet in
+                try await loadAssets(isQuiet: isQuiet)
+            }
+        }
         .onDisappear {
             if isUnlocked {
                 Task { await lockVault() }
@@ -115,18 +124,33 @@ struct LockedFolderSectionView: View {
         do {
             try await appState.apiClient.unlockSession(pinCode: pinCode)
             pinCode = ""
+            isLoading = true
             isUnlocked = true
-            let dtos = try await appState.apiClient.fetchLockedAssets()
-            lockedAssets = dtos.map { AssetRecord(from: $0) }.sorted { $0.localDateTime > $1.localDateTime }
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func loadAssets(isQuiet: Bool) async throws {
+        defer { isLoading = false }
+        do {
+            let assets = try await appState.apiClient.fetchLockedAssets().map {
+                var record = AssetRecord(from: $0)
+                record.visibility = AssetDestination.locked.rawValue
+                return record
+            }.sorted { $0.localDateTime > $1.localDateTime }
+            guard isUnlocked, !Task.isCancelled else { return }
+            if assets != loadedAssets { loadedAssets = assets }
+        } catch {
+            if !isQuiet, !Task.isCancelled { appState.showToast("Couldn't load the Locked Folder: \(error.localizedDescription)") }
+            throw error
         }
     }
 
     private func lockVault() async {
         try? await appState.apiClient.lockSession()
         isUnlocked = false
-        lockedAssets = []
+        loadedAssets = []
         pinCode = ""
     }
 }

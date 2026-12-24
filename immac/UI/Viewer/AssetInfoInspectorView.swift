@@ -12,6 +12,8 @@ struct AssetInfoInspectorView: View {
     @State private var longitudeText: String = ""
     @State private var rating: Int = 0
     @State private var captureDate: Date = Date()
+    /// Values last loaded from or saved to the server, so Save sends only what was edited.
+    @State private var savedFields: EditableFields?
     @State private var isSaving: Bool = false
     @State private var isLoading: Bool = true
     @State private var saveMessage: String?
@@ -251,6 +253,24 @@ struct AssetInfoInspectorView: View {
         }
     }
 
+    private struct EditableFields {
+        let description: String
+        let latitudeText: String
+        let longitudeText: String
+        let rating: Int
+        let captureDate: Date
+    }
+
+    private var currentFields: EditableFields {
+        EditableFields(
+            description: descriptionText,
+            latitudeText: latitudeText,
+            longitudeText: longitudeText,
+            rating: rating,
+            captureDate: captureDate
+        )
+    }
+
     private func loadDetails() async {
         isLoading = true
         saveMessage = nil
@@ -259,6 +279,7 @@ struct AssetInfoInspectorView: View {
         latitudeText = asset.latitude.map { String(format: "%.6f", $0) } ?? ""
         longitudeText = asset.longitude.map { String(format: "%.6f", $0) } ?? ""
         captureDate = MediaFormatting.parseISODate(asset.localDateTime) ?? Date()
+        savedFields = currentFields
 
         defer { isLoading = false }
         async let detailTask = try? appState.apiClient.fetchAsset(id: asset.id)
@@ -267,12 +288,13 @@ struct AssetInfoInspectorView: View {
         if let dto {
             detailedDTO = dto
             descriptionText = dto.exifInfo?.description ?? descriptionText
-            rating = dto.exifInfo?.rating ?? rating
+            if let exif = dto.exifInfo { rating = exif.rating ?? 0 }
             if let lat = dto.exifInfo?.latitude { latitudeText = String(format: "%.6f", lat) }
             if let lon = dto.exifInfo?.longitude { longitudeText = String(format: "%.6f", lon) }
             if let parsed = MediaFormatting.parseISODate(dto.exifInfo?.dateTimeOriginal ?? dto.localDateTime) {
                 captureDate = parsed
             }
+            savedFields = currentFields
             appState.updateAssetRecordLocally(AssetRecord(from: dto))
         }
         if let loadedFaces {
@@ -285,16 +307,26 @@ struct AssetInfoInspectorView: View {
         saveMessage = nil
         defer { isSaving = false }
 
-        let update = AssetUpdateRequest(
-            description: descriptionText,
-            dateTimeOriginal: MediaFormatting.isoStandard.string(from: captureDate),
-            latitude: Double(latitudeText),
-            longitude: Double(longitudeText),
-            rating: rating
-        )
+        let edited = currentFields
+        var update = AssetUpdateRequest()
+        if edited.description != savedFields?.description { update.description = edited.description }
+        if edited.captureDate != savedFields?.captureDate {
+            update.dateTimeOriginal = MediaFormatting.isoStandard.string(from: edited.captureDate)
+        }
+        if edited.latitudeText != savedFields?.latitudeText || edited.longitudeText != savedFields?.longitudeText {
+            // Immich only accepts the two together.
+            guard let lat = Double(edited.latitudeText), let lon = Double(edited.longitudeText) else {
+                saveMessage = "Enter both latitude and longitude"
+                return
+            }
+            update.latitude = lat
+            update.longitude = lon
+        }
+        if edited.rating != savedFields?.rating { update.rating = edited.rating }
         do {
             let updated = try await appState.apiClient.updateAsset(id: asset.id, update: update)
             detailedDTO = updated
+            savedFields = edited
             appState.updateAssetRecordLocally(AssetRecord(from: updated))
             saveMessage = "Saved"
         } catch {

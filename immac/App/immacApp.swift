@@ -5,6 +5,8 @@ import AppKit
 struct immacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var appState = AppState()
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     init() {
         if CommandLine.arguments.contains("--self-test") {
@@ -23,16 +25,24 @@ struct immacApp: App {
 
     var body: some Scene {
         Window("immac", id: "main") {
-            RootBootstrapView(appState: appState, appDelegate: appDelegate)
+            RootBootstrapView(appState: appState)
         }
         .windowToolbarStyle(.unified(showsTitle: false))
+        // Otherwise macOS would bring back a window that was open at the last quit, also when launched at login
+        .restorationBehavior(appState.settings.opensInMenuBarAtLogin ? .disabled : .automatic)
+        // Runs once at launch, before any window appears, because there may not be one
+        .onChange(of: 0, initial: true) {
+            appState.onOpenMainWindow = { openWindow(id: "main") }
+            appState.onOpenSettings = { openSettings() }
+            appDelegate.start(with: appState)
+        }
         Settings {
             SettingsWindowView(appState: appState)
         }
         .commands {
             CommandMenu("View") {
                 Toggle(
-                    "Group by Month",
+                    "Show Months",
                     isOn: Binding(
                         get: { appState.settings.groupByMonth },
                         set: { appState.settings.groupByMonth = $0 }
@@ -42,7 +52,7 @@ struct immacApp: App {
             }
             CommandMenu("Library") {
                 Button("Sync Now") {
-                    Task { await appState.performDeltaSync() }
+                    Task { await appState.syncNow() }
                 }
                 .keyboardShortcut("r", modifiers: .command)
 
@@ -70,8 +80,6 @@ struct immacApp: App {
 
 private struct RootBootstrapView: View {
     @Bindable var appState: AppState
-    let appDelegate: AppDelegate
-    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Group {
@@ -97,13 +105,6 @@ private struct RootBootstrapView: View {
                     }
                 }
             }
-        }
-        .task {
-            appState.onOpenMainWindow = {
-                openWindow(id: "main")
-            }
-            appDelegate.attach(appState: appState)
-            await appState.bootstrapIfNeeded()
         }
     }
 }

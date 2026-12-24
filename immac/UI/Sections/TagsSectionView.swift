@@ -3,7 +3,8 @@ import SwiftUI
 struct TagsSectionView: View {
     @Bindable var appState: AppState
     @State private var selectedTag: TagDTO?
-    @State private var tagAssets: [AssetRecord] = []
+    @State private var loadedAssets: [AssetRecord] = []
+    private var tagAssets: [AssetRecord] { appState.current(loadedAssets) }
     @State private var newTagName = ""
     @State private var isLoading = false
 
@@ -40,11 +41,11 @@ struct TagsSectionView: View {
             Divider()
 
             Group {
-                if let tag = selectedTag {
+                if selectedTag != nil {
                     if isLoading {
                         ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if tagAssets.isEmpty {
-                        ContentUnavailableView("No Photos Tagged \"\(tag.value)\"", systemImage: "tag")
+                        EmptyPageView("No Photos")
                     } else {
                         PhotoGridCollectionView(
                             assets: tagAssets,
@@ -63,7 +64,7 @@ struct TagsSectionView: View {
                                 appState.openViewer(assets: tagAssets, selectedAssetId: asset.id, sourceRect: rect)
                             },
                             onToggleStack: { _ in },
-                            onToggleFavorite: { ids in Task { await appState.toggleFavorite(ids: ids) } },
+                            onToggleFavorite: { assets in Task { await appState.toggleFavorite(assets) } },
                             onDeleteOrTrash: { ids in Task { await appState.moveToTrash(ids: ids) } },
                             onRestore: { _ in },
                             onCopyAssets: { SharingHelper.copyAssetsToPasteboard($0, apiClient: appState.apiClient, appState: appState) },
@@ -72,24 +73,41 @@ struct TagsSectionView: View {
                             onAddToAlbum: { _ in appState.showAddToAlbumSheet = true },
                             onTagAssets: { _ in appState.showTagSheet = true },
                             onScrollChanged: { _, _, _, _ in },
-                            onLayoutUpdated: { _ in }
+                            onLayoutUpdated: { _ in },
+                            onMoveTo: appState.moveHandler
                         )
                     }
                 } else {
-                    ContentUnavailableView("Select a Tag", systemImage: "tag", description: Text("Browse hierarchical tags on the left."))
+                    EmptyPageView("Select a Tag")
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .task(id: selectedTag?.id) {
+            guard let id = selectedTag?.id else { return }
+            await appState.loadAndFollow { changes in
+                changes.hasDetails || !changes.added.isEmpty || !changes.restored.isEmpty
+                    || loadedAssets.contains { changes.updated.contains($0.id) }
+            } load: { isQuiet in
+                try await loadAssets(ofTag: id, isQuiet: isQuiet)
+            }
         }
         .task {
             if let list = try? await appState.apiClient.fetchTags() {
                 appState.tags = list
             }
         }
-        .onChange(of: selectedTag) { _, newTag in
-            if let newTag {
-                Task { await loadTagAssets(newTag) }
+        .onChange(of: appState.showTagSheet) { _, isShown in
+            // Tags may have been changed or deleted in the sheet
+            guard !isShown, let tag = selectedTag else { return }
+            if appState.tags.contains(where: { $0.id == tag.id }) {
+                Task { try? await loadAssets(ofTag: tag.id, isQuiet: true) }
+            } else {
+                selectedTag = nil
             }
+        }
+        .onChange(of: selectedTag?.id) { _, newTag in
+            if newTag != nil { isLoading = true }
         }
     }
 
@@ -103,74 +121,19 @@ struct TagsSectionView: View {
         }
     }
 
-    private func loadTagAssets(_ tag: TagDTO) async {
-        isLoading = true
-        defer { isLoading = false }
-        if let buckets = try? await appState.apiClient.fetchTimelineBuckets(size: "MONTH", tagId: tag.id) {
-            var all: [AssetRecord] = []
-            for bucket in buckets {
-                if let payload = try? await appState.apiClient.fetchTimelineBucket(timeBucket: bucket.timeBucket, size: "MONTH", tagId: tag.id) {
-                    all.append(contentsOf: payload.normalizedAssets(timeBucket: bucket.timeBucket).map { AssetRecord(from: $0) })
-                }
+    private func loadAssets(ofTag id: String, isQuiet: Bool) async throws {
+        do {
+            let assets = try await appState.apiClient.fetchAssets(tagId: id)
+                .map { AssetRecord(from: $0) }.sorted { $0.localDateTime > $1.localDateTime }
+            guard selectedTag?.id == id, !Task.isCancelled else { return }
+            if assets != loadedAssets { loadedAssets = assets }
+            isLoading = false
+        } catch {
+            if !Task.isCancelled {
+                isLoading = false
+                if !isQuiet { appState.showToast("Couldn't load photos: \(error.localizedDescription)") }
             }
-            tagAssets = all.sorted { $0.localDateTime > $1.localDateTime }
-        }
-    }
-}
-
-struct TagPickerSheet: View {
-    @Bindable var appState: AppState
-    let assetIds: [String]
-    @Environment(\.dismiss) private var dismiss
-    @State private var newName = ""
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Tag \(assetIds.count) item(s)")
-                .font(.headline)
-
-            HStack {
-                TextField("New tag…", text: $newName)
-                    .textFieldStyle(.roundedBorder)
-                Button("Create & Apply") {
-                    Task {
-                        if let tag = try? await appState.apiClient.createTag(CreateTagRequest(name: newName)) {
-                            appState.tags.append(tag)
-                            try? await appState.apiClient.tagAssets(tagId: tag.id, assetIds: assetIds)
-                            appState.showToast("Tagged as \"\(tag.value)\"")
-                            dismiss()
-                        }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
-
-            List(appState.tags) { tag in
-                Button {
-                    Task {
-                        try? await appState.apiClient.tagAssets(tagId: tag.id, assetIds: assetIds)
-                        appState.showToast("Tagged as \"\(tag.value)\"")
-                        dismiss()
-                    }
-                } label: {
-                    Label(tag.value, systemImage: "tag")
-                }
-                .buttonStyle(.plain)
-            }
-            .frame(height: 220)
-
-            HStack {
-                Spacer()
-                Button("Close") { dismiss() }.buttonStyle(.bordered)
-            }
-        }
-        .padding(20)
-        .frame(width: 380)
-        .task {
-            if appState.tags.isEmpty, let list = try? await appState.apiClient.fetchTags() {
-                appState.tags = list
-            }
+            throw error
         }
     }
 }

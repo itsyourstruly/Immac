@@ -85,10 +85,13 @@ struct HeroMediaViewerOverlay: View {
     @State private var isOpenAnimationSettled: Bool = false
     @State private var displayImage: NSImage?
     @State private var loadedQuality: Int = 0 // 0=placeholder, 1=thumb, 2=preview, 3=original
+    /// The `viewerContentRevision` that `displayImage` belongs to.
+    @State private var displayedRevision: Int
 
     init(appState: AppState, namespace: Namespace.ID) {
         self.appState = appState
         self.namespace = namespace
+        self._displayedRevision = State(initialValue: appState.viewerContentRevision)
         if let asset = appState.currentViewerAsset {
             let (initial, quality) = Self.immediateCachedImage(for: asset, cache: appState.imageCache)
             self._displayImage = State(initialValue: initial)
@@ -131,6 +134,18 @@ struct HeroMediaViewerOverlay: View {
     @State private var isTrackpadPulling: Bool = false
     @State private var lastTrackpadVelocityY: CGFloat = 0
 
+    // Two-finger swipe between items
+    private enum TrackpadAxis { case undecided, horizontal, vertical }
+    @State private var trackpadAxis: TrackpadAxis = .undecided
+    @State private var trackpadTravel: CGSize = .zero
+    @State private var swipeOffset: CGFloat = 0
+    @State private var swipeVelocity: CGFloat = 0
+    /// Direction of a swipe whose slide is still animating, or 0.
+    @State private var pendingSwipeStep: Int = 0
+
+    /// Which step arrow the pointer is close to: -1 left, 1 right, 0 neither.
+    @State private var nearbyArrow: Int = 0
+
     // Video & event monitors
     @State private var videoPlayTrigger: Int = 0
     @State private var shuttleCommand: VideoShuttleCommand?
@@ -157,10 +172,16 @@ struct HeroMediaViewerOverlay: View {
     var body: some View {
         GeometryReader { geo in
             if let asset = appState.currentViewerAsset, appState.isViewerVisible {
-                let inspectorInset: CGFloat = (appState.showInspector && animProgress > 0.5) ? 316 : 0
+                let inspectorInset: CGFloat = (appState.isSidePanelOpen && animProgress > 0.5) ? 316 : 0
                 let mediaContainerSize = CGSize(width: max(200, geo.size.width - inspectorInset), height: geo.size.height)
                 // Edge-to-edge aspect-fitted rect (zero margins!)
-                let fitted = HeroGeometry.fittedRect(aspectRatio: asset.aspectRatio, in: mediaContainerSize, padding: 0)
+                // While editing, the photo sits exactly where the crop frame will draw it, so it moves only once.
+                let isEditing = appState.photoEditor != nil && animProgress > 0.5
+                let fitted = HeroGeometry.fittedRect(
+                    aspectRatio: asset.aspectRatio,
+                    in: isEditing ? PhotoCropView.photoArea(in: mediaContainerSize, isVideo: asset.isVideo) : mediaContainerSize,
+                    padding: isEditing ? PhotoCropView.margin : 0
+                )
                 let source = appState.heroSourceRect != .zero
                     ? appState.heroSourceRect
                     : fitted.insetBy(dx: fitted.width * 0.28, dy: fitted.height * 0.28)
@@ -186,7 +207,8 @@ struct HeroMediaViewerOverlay: View {
                                 posterImage: resolvedImage,
                                 autoPlayDelay: 0.25,
                                 togglePlayTrigger: $videoPlayTrigger,
-                                shuttleCommand: $shuttleCommand
+                                shuttleCommand: $shuttleCommand,
+                                editor: appState.photoEditor
                             )
                             .frame(width: activeRect.width, height: activeRect.height)
                             .scaleEffect(pullDismissScale)
@@ -205,18 +227,20 @@ struct HeroMediaViewerOverlay: View {
                                         .transition(.opacity)
                                 }
 
-                                // Native macOS VisionKit Live Text overlay (I-beam hover, drag-to-highlight, copy, Look Up)
-                                if isOpenAnimationSettled && appState.heroPhase == .open && !asset.isVideo && !isPlayingLivePhoto {
+                                // Selectable text (I-beam hover, drag to highlight, copy, Look Up)
+                                if isOpenAnimationSettled && appState.heroPhase == .open && !asset.isVideo && !isPlayingLivePhoto
+                                    && appState.photoEditor == nil && displayedRevision == appState.viewerContentRevision {
                                     LiveTextImageOverlay(
                                         assetId: asset.id,
                                         image: activeImage,
                                         imageQuality: loadedQuality,
-                                        controller: liveTextController
+                                        controller: liveTextController,
+                                        loadOriginal: { await originalImage(for: asset, maxPixelSize: 6000) }
                                     )
                                     .frame(width: renderedW, height: renderedH)
                                 }
 
-                                if asset.livePhotoVideoId != nil && animProgress > 0.85 {
+                                if asset.livePhotoVideoId != nil && animProgress > 0.85 && appState.photoEditor == nil {
                                     HStack(spacing: 4) {
                                         Image(systemName: "livephoto")
                                         Text("LIVE")
@@ -244,18 +268,22 @@ struct HeroMediaViewerOverlay: View {
                         }
                     }
                     .position(
-                        x: activeRect.midX + panOffset.width + pullOffset.width,
+                        x: activeRect.midX + panOffset.width + pullOffset.width + swipeOffset,
                         y: activeRect.midY + panOffset.height + pullOffset.height
                     )
                     .frame(width: mediaContainerSize.width, height: mediaContainerSize.height, alignment: .topLeading)
+                    .overlay {
+                        swipeNeighbor(in: mediaContainerSize)
+                    }
                     .clipped()
                     .contentShape(Rectangle())
                     .onContinuousHover { phase in
                         switch phase {
                         case .active(let pt):
                             cursorLocation = pt
+                            updateNearbyArrow(pointer: pt, in: mediaContainerSize)
                         case .ended:
-                            break
+                            if nearbyArrow != 0 { nearbyArrow = 0 }
                         }
                     }
                     .simultaneousGesture(
@@ -264,7 +292,7 @@ struct HeroMediaViewerOverlay: View {
                                 // Let video controls handle drags natively
                                 guard !asset.isVideo else { return }
 
-                                // Yield to VisionKit Live Text when starting a click/drag over recognized text
+                                // Yield to text selection when starting a click/drag over recognized text
                                 if !isPointerDraggingPan && pullOffset == .zero && !isDraggingLiveText {
                                     if liveTextController.isPointerOverText {
                                         isDraggingLiveText = true
@@ -364,34 +392,48 @@ struct HeroMediaViewerOverlay: View {
                             }
                         }
                     }
+                    // Keep the media area against the left edge, so it sits beside the info panel
+                    // and pointer positions match the overlay's own coordinates.
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     // Subtle Left / Right Step Controls
-                    if animProgress > 0.8 && appState.viewerAssets.count > 1 && zoomScale <= 1.05 {
+                    if animProgress > 0.8 && appState.viewerAssets.count > 1 && zoomScale <= 1.05 && appState.photoEditor == nil {
                         HStack {
                             if appState.viewerCurrentIndex > 0 {
-                                Button {
+                                ViewerStepButton(systemImage: "chevron.left", label: "Previous", isPointerNear: nearbyArrow == -1) {
                                     step(by: -1)
-                                } label: {
-                                    Image(systemName: "chevron.left")
-                                        .frame(width: 28, height: 28)
                                 }
-                                .buttonStyle(.glass)
-                                .padding(.leading, 16)
+                                .padding(.leading, 6)
                             }
                             Spacer()
                             if appState.viewerCurrentIndex < appState.viewerAssets.count - 1 {
-                                Button {
+                                ViewerStepButton(systemImage: "chevron.right", label: "Next", isPointerNear: nearbyArrow == 1) {
                                     step(by: 1)
-                                } label: {
-                                    Image(systemName: "chevron.right")
-                                        .frame(width: 28, height: 28)
                                 }
-                                .buttonStyle(.glass)
-                                .padding(.trailing, 16 + inspectorInset)
+                                .padding(.trailing, 6 + inspectorInset)
                             }
                         }
                         .frame(maxHeight: .infinity)
                         .opacity(Double(animProgress))
+                    }
+
+                    if let editor = appState.photoEditor {
+                        if let image = editor.image, editor.isCropVisible {
+                            PhotoCropView(session: editor, image: image)
+                                .background(Color(nsColor: .windowBackgroundColor))
+                                .compositingGroup() // fades as one picture, or the background would flash through the photo
+                                .frame(width: mediaContainerSize.width, height: mediaContainerSize.height)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                // With nothing changed, the same photo is right behind it and grows back on its own.
+                                .transition(.asymmetric(insertion: .opacity, removal: editor.hasChanges || editor.zoom > 1 || (editor.video.map { abs($0.currentTime - editor.startTime) > 0.1 } ?? false) ? .opacity : .identity))
+                        }
+                        HStack {
+                            Spacer()
+                            PhotoEditSidebar(session: editor, appState: appState)
+                                .padding(.trailing, 12)
+                                .padding(.vertical, 14)
+                        }
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
 
                     // Slide-Over Info Inspector
@@ -409,12 +451,21 @@ struct HeroMediaViewerOverlay: View {
                 .onChange(of: mediaContainerSize) { _, newSize in
                     latestViewportSize = newSize
                     latestFittedRect = HeroGeometry.fittedRect(aspectRatio: asset.aspectRatio, in: newSize, padding: 0)
+                    // Keep a zoomed photo within reach when the info panel opens, closes, or the window resizes
+                    panOffset = HeroGeometry.clampedPan(
+                        panOffset,
+                        scale: zoomScale,
+                        fittedSize: latestFittedRect.size,
+                        viewportSize: newSize
+                    )
+                    dragStartPan = panOffset
                 }
                 .task(id: asset.id) {
                     latestViewportSize = mediaContainerSize
                     latestFittedRect = fitted
                     resetZoomAndPan()
                     await loadProgressive(for: asset)
+                    await prefetchNeighbors()
                 }
                 .onAppear {
                     latestViewportSize = mediaContainerSize
@@ -426,6 +477,17 @@ struct HeroMediaViewerOverlay: View {
                 .onDisappear {
                     cancelLivePhotoHold()
                     removeEventMonitors()
+                }
+                .onChange(of: appState.photoEditor == nil) { _, _ in
+                    withAnimation(.spring(duration: 0.32, bounce: 0.0)) { resetZoomAndPan() }
+                }
+                .onChange(of: appState.viewerContentRevision) { _, revision in
+                    guard let asset = appState.currentViewerAsset else { return }
+                    let (image, quality) = Self.immediateCachedImage(for: asset, cache: appState.imageCache)
+                    displayImage = image
+                    loadedQuality = quality
+                    displayedRevision = revision
+                    Task { await loadProgressive(for: asset) }
                 }
                 .onChange(of: appState.viewerGeneration) { _, _ in
                     if appState.heroPhase == .opening {
@@ -439,6 +501,8 @@ struct HeroMediaViewerOverlay: View {
                                 animProgress = 0
                                 isOpenAnimationSettled = false
                                 pullOffset = .zero
+                                swipeOffset = 0
+                                pendingSwipeStep = 0
                                 resetZoomAndPan()
                             }
                         }
@@ -481,8 +545,10 @@ struct HeroMediaViewerOverlay: View {
 
     private func triggerDismissAnimation() {
         let token = appState.viewerGeneration
+        pendingSwipeStep = 0
         withAnimation(.spring(duration: 0.28, bounce: 0.0), completionCriteria: .removed) {
             animProgress = 0.0
+            swipeOffset = 0
             pullOffset = .zero
             zoomScale = 1.0
             panOffset = .zero
@@ -545,7 +611,111 @@ struct HeroMediaViewerOverlay: View {
         }
     }
 
+    // MARK: - Swipe between items
+
+    private static let swipeGap: CGFloat = 24
+
+    private var swipePageWidth: CGFloat { latestViewportSize.width + Self.swipeGap }
+
+    /// The item being swiped in, one page to the side of the current one.
+    @ViewBuilder
+    private func swipeNeighbor(in containerSize: CGSize) -> some View {
+        let direction = swipeOffset < 0 ? 1 : -1
+        let index = appState.viewerCurrentIndex + direction
+        if swipeOffset != 0, appState.viewerAssets.indices.contains(index) {
+            let neighbor = appState.viewerAssets[index]
+            let rect = HeroGeometry.fittedRect(aspectRatio: neighbor.aspectRatio, in: containerSize)
+            Group {
+                if let image = Self.immediateCachedImage(for: neighbor, cache: appState.imageCache).0 {
+                    Image(nsImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    Color.primary.opacity(0.08)
+                }
+            }
+            .frame(width: rect.width, height: rect.height)
+            .clipped()
+            .position(
+                x: rect.midX + swipeOffset + CGFloat(direction) * (containerSize.width + Self.swipeGap),
+                y: rect.midY
+            )
+            .allowsHitTesting(false)
+        }
+    }
+
+    private func updateSwipe(by delta: CGFloat) {
+        swipeVelocity = swipeVelocity * 0.6 + delta * 0.4
+        let proposed = swipeOffset + delta
+        let target = appState.viewerCurrentIndex + (proposed < 0 ? 1 : -1)
+        // Resist at the first and last item
+        let hasTarget = appState.viewerAssets.indices.contains(target)
+        swipeOffset = hasTarget ? min(max(proposed, -swipePageWidth), swipePageWidth) : swipeOffset + delta * 0.2
+    }
+
+    private func endSwipe(cancelled: Bool) {
+        let direction = swipeOffset < 0 ? 1 : -1
+        let hasTarget = appState.viewerAssets.indices.contains(appState.viewerCurrentIndex + direction)
+        let isFlick = abs(swipeVelocity) > 6 && abs(swipeOffset) > 20 && (swipeVelocity < 0) == (swipeOffset < 0)
+        let isFarEnough = abs(swipeOffset) > swipePageWidth * 0.25
+        guard !cancelled, hasTarget, swipeOffset != 0, isFlick || isFarEnough else {
+            withAnimation(.spring(duration: 0.28, bounce: 0.0)) { swipeOffset = 0 }
+            return
+        }
+        pendingSwipeStep = direction
+        let generation = appState.viewerGeneration
+        let startIndex = appState.viewerCurrentIndex
+        withAnimation(.spring(duration: 0.28, bounce: 0.0), completionCriteria: .logicallyComplete) {
+            swipeOffset = -CGFloat(direction) * swipePageWidth
+        } completion: {
+            if appState.viewerGeneration == generation, appState.viewerCurrentIndex == startIndex {
+                finishPendingSwipe()
+            }
+        }
+    }
+
+    /// Makes the swiped-in item the current one. Safe to call when no swipe is waiting.
+    private func finishPendingSwipe() {
+        guard pendingSwipeStep != 0 else { return }
+        let direction = pendingSwipeStep
+        pendingSwipeStep = 0
+        step(by: direction)
+    }
+
+    private func prefetchNeighbors() async {
+        for delta in [1, -1] {
+            let index = appState.viewerCurrentIndex + delta
+            guard !Task.isCancelled, appState.viewerAssets.indices.contains(index) else { continue }
+            let neighbor = appState.viewerAssets[index]
+            guard Self.immediateCachedImage(for: neighbor, cache: appState.imageCache).1 < 2 else { continue }
+            _ = try? await appState.imageCache.loadImage(
+                assetId: neighbor.id,
+                variant: .preview,
+                thumbhash: neighbor.thumbhash,
+                maxPixelSize: 1800
+            )
+        }
+    }
+
+    private func updateNearbyArrow(pointer: CGPoint, in size: CGSize) {
+        let reach: CGFloat = 110
+        let arrowInset: CGFloat = 40
+        let near: Int
+        if hypot(pointer.x - arrowInset, pointer.y - size.height / 2) < reach {
+            near = -1
+        } else if hypot(pointer.x - (size.width - arrowInset), pointer.y - size.height / 2) < reach {
+            near = 1
+        } else {
+            near = 0
+        }
+        if near != nearbyArrow { nearbyArrow = near }
+    }
+
     private func step(by delta: Int) {
+        finishPendingSwipe()
+        var swipeReset = Transaction()
+        swipeReset.disablesAnimations = true
+        withTransaction(swipeReset) { swipeOffset = 0 }
         resetZoomAndPan()
         appState.stepViewer(by: delta)
         if let next = appState.currentViewerAsset {
@@ -648,14 +818,18 @@ struct HeroMediaViewerOverlay: View {
 
     private func loadOriginal(for asset: AssetRecord) async {
         guard loadedQuality < 3 else { return }
-        if let data = try? await appState.apiClient.fetchOriginalData(assetId: asset.id),
-           let full = await Task.detached(priority: .userInitiated, operation: {
-               ImageDecoder.decodeDownsampledImage(data: data, maxPixelSize: 4096)
-           }).value,
+        if let full = await originalImage(for: asset, maxPixelSize: 4096),
            appState.currentViewerAsset?.id == asset.id {
             displayImage = full
             loadedQuality = 3
         }
+    }
+
+    private func originalImage(for asset: AssetRecord, maxPixelSize: Int) async -> NSImage? {
+        guard let data = try? await appState.apiClient.fetchOriginalData(assetId: asset.id, edited: true) else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            ImageDecoder.decodeDownsampledImage(data: data, maxPixelSize: maxPixelSize)
+        }.value
     }
 
     private func viewerPoint(from event: NSEvent) -> CGPoint? {
@@ -684,6 +858,31 @@ struct HeroMediaViewerOverlay: View {
 
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+            if let editor = appState.photoEditor {
+                // A dialog asking about unsaved changes handles its own keys
+                if editor.isConfirmingDiscard { return event }
+                if event.keyCode == 53 {
+                    appState.cancelPhotoEdit()
+                    return nil
+                }
+                if flags.contains(.command), chars == "z" {
+                    if flags.contains(.shift) { editor.redo() } else { editor.undo() }
+                    return nil
+                }
+                if event.keyCode == 49, let video = editor.video {
+                    if !editor.isSaving, !event.isARepeat { video.togglePlaying() }
+                    return nil
+                }
+                if flags.contains(.command), ["=", "+", "-", "0"].contains(chars) {
+                    withAnimation(.spring(duration: 0.22, bounce: 0.0)) {
+                        if chars == "0" { editor.resetZoom() } else { editor.zoom(by: chars == "-" ? 1 / 1.35 : 1.35) }
+                    }
+                    return nil
+                }
+                // Nothing else may move to, close or delete a photo while it is being edited
+                return flags.contains(.command) ? event : nil
+            }
 
             switch event.keyCode {
             case 53: // Esc
@@ -739,7 +938,7 @@ struct HeroMediaViewerOverlay: View {
                     switch chars {
                     case "f":
                         if let asset = appState.currentViewerAsset, appState.capabilities.canUpdate {
-                            Task { await appState.toggleFavorite(ids: [asset.id]) }
+                            Task { await appState.toggleFavorite([asset]) }
                         }
                         return nil
                     case "i":
@@ -767,6 +966,11 @@ struct HeroMediaViewerOverlay: View {
         // 2. Native Mac Trackpad Pinch-to-Zoom anchored strictly at live cursor position!
         magnifyMonitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { event in
             guard appState.isViewerVisible, appState.heroPhase == .open else { return event }
+            if let editor = appState.photoEditor {
+                editor.zoom(by: max(0.5, 1 + event.magnification), at: viewerPoint(from: event))
+                return nil
+            }
+            finishPendingSwipe()
             let pt = viewerPoint(from: event)
             if let pt { cursorLocation = pt }
 
@@ -812,7 +1016,18 @@ struct HeroMediaViewerOverlay: View {
                     let hostPt = host.convert(loc, from: nil)
                     if !host.bounds.contains(hostPt) { return event }
                 }
-                if appState.showInspector && loc.x > contentView.bounds.width - 320 { return event }
+                if appState.isSidePanelOpen && loc.x > contentView.bounds.width - 320 { return event }
+                if let editor = appState.photoEditor {
+                    let scale: CGFloat = event.hasPreciseScrollingDeltas ? 1 : 10
+                    if event.modifierFlags.contains(.option) {
+                        editor.zoom(by: max(0.7, min(1.4, 1 + event.scrollingDeltaY * 0.012 * scale)), at: viewerPoint(from: event))
+                    } else {
+                        editor.movePan(to: CGSize(
+                            width: editor.pan.width + event.scrollingDeltaX * scale, height: editor.pan.height + event.scrollingDeltaY * scale
+                        ))
+                    }
+                    return nil
+                }
             }
 
             // Option + Scroll wheel zooms smoothly into the cursor position (for mouse wheel users too!)
@@ -851,11 +1066,25 @@ struct HeroMediaViewerOverlay: View {
 
             switch event.phase {
             case .began:
+                finishPendingSwipe()
                 isTrackpadPulling = true
+                trackpadAxis = .undecided
+                trackpadTravel = .zero
                 lastTrackpadVelocityY = 0
+                swipeVelocity = 0
                 return nil
             case .changed:
                 guard isTrackpadPulling else { return event }
+                if trackpadAxis == .undecided {
+                    trackpadTravel.width += horizDelta
+                    trackpadTravel.height += downDelta
+                    guard hypot(trackpadTravel.width, trackpadTravel.height) >= 4 else { return nil }
+                    trackpadAxis = abs(trackpadTravel.width) > abs(trackpadTravel.height) ? .horizontal : .vertical
+                }
+                if trackpadAxis == .horizontal {
+                    updateSwipe(by: horizDelta)
+                    return nil
+                }
                 let nextY = max(0, pullOffset.height + downDelta)
                 let nextX = pullOffset.width + horizDelta * 0.35
                 lastTrackpadVelocityY = downDelta
@@ -864,6 +1093,10 @@ struct HeroMediaViewerOverlay: View {
             case .ended, .cancelled:
                 guard isTrackpadPulling else { return event }
                 isTrackpadPulling = false
+                if trackpadAxis == .horizontal {
+                    endSwipe(cancelled: event.phase == .cancelled)
+                    return nil
+                }
                 if pullOffset.height > 75 || (pullOffset.height > 30 && lastTrackpadVelocityY > 10) {
                     appState.gridBridge.suppressPostDismissScrollMomentum()
                     appState.dismissViewer()
@@ -874,7 +1107,8 @@ struct HeroMediaViewerOverlay: View {
                 }
                 return nil
             default:
-                if event.momentumPhase != [] && pullOffset.height > 0 {
+                // The gesture already ended; its momentum must not scroll the grid behind the viewer
+                if event.momentumPhase != [] {
                     return nil
                 }
                 return event
@@ -895,5 +1129,51 @@ struct HeroMediaViewerOverlay: View {
             NSEvent.removeMonitor(monitor)
             magnifyMonitor = nil
         }
+    }
+}
+
+/// Previous/next control: a small glass circle that grows into a larger rounded button as the pointer approaches.
+private struct ViewerStepButton: View {
+    let systemImage: String
+    let label: String
+    let isPointerNear: Bool
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovering = false
+
+    /// A very light blue while the pointer is on the button, a little deeper in light mode so it stays visible.
+    private var iconColor: Color {
+        guard isHovering else { return .primary }
+        return colorScheme == .dark
+            ? Color(red: 0.72, green: 0.87, blue: 1.0)
+            : Color(red: 0.40, green: 0.68, blue: 0.96)
+    }
+
+    private var isExpanded: Bool { isPointerNear || isHovering }
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                // Only the glass changes size, so the icon stays exactly where it is
+                Color.clear
+                    .frame(width: isExpanded ? 64 : 28, height: isExpanded ? 60 : 28)
+                    .glassEffect(
+                        .regular.interactive(),
+                        in: RoundedRectangle(cornerRadius: isExpanded ? 18 : 14, style: .continuous)
+                    )
+                    .animation(.spring(duration: 0.26, bounce: 0.15), value: isExpanded)
+                Image(systemName: systemImage)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(iconColor)
+                    .animation(.easeOut(duration: 0.15), value: isHovering)
+            }
+            .frame(width: 68, height: 64)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .help(label)
+        .accessibilityLabel(label)
     }
 }

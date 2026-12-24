@@ -11,6 +11,7 @@ struct SharedSectionView: View {
     }
 
     @State private var tab: Tab = .albums
+    @State private var selectedAlbum: AlbumDTO?
     @State private var sharedAlbums: [AlbumDTO] = []
     @State private var partners: [PartnerDTO] = []
     @State private var sharedLinks: [SharedLinkDTO] = []
@@ -19,6 +20,33 @@ struct SharedSectionView: View {
     private let columns = [GridItem(.adaptive(minimum: 190, maximum: 260), spacing: 18)]
 
     var body: some View {
+        Group {
+            if let album = selectedAlbum {
+                AlbumDetailView(
+                    appState: appState,
+                    album: album,
+                    backTitle: "Shared",
+                    onBack: { selectedAlbum = nil },
+                    onChanged: { await loadSharedAlbums() }
+                )
+                .id(album.id)
+            } else {
+                overview
+            }
+        }
+        .task {
+            await appState.loadAndFollow { changes in
+                changes.hasAlbumEdits || !changes.albums.isEmpty || !changes.assets.isEmpty
+            } load: { isQuiet in
+                if isQuiet { await loadSharedAlbums() } else { await loadAll() }
+            }
+        }
+        .onChange(of: appState.albumContentsRevision) {
+            Task { await loadSharedAlbums() }
+        }
+    }
+
+    private var overview: some View {
         VStack(spacing: 0) {
             HStack {
                 Picker("Shared", selection: $tab) {
@@ -49,19 +77,23 @@ struct SharedSectionView: View {
                     switch tab {
                     case .albums:
                         if sharedAlbums.isEmpty {
-                            ContentUnavailableView("No Shared Albums", systemImage: "person.2", description: Text("Albums shared with or by you appear here."))
+                            EmptyPageView("No Shared Albums")
                                 .padding(.top, 60)
                         } else {
                             LazyVGrid(columns: columns, spacing: 20) {
                                 ForEach(sharedAlbums) { album in
                                     AlbumCardView(album: album, imageCache: appState.imageCache)
+                                        .onTapGesture {
+                                            appState.selectedAssetIds.removeAll()
+                                            selectedAlbum = album
+                                        }
                                 }
                             }
                             .padding(20)
                         }
                     case .partners:
                         if partners.isEmpty {
-                            ContentUnavailableView("No Partners", systemImage: "person.2.wave.2", description: Text("Partner libraries shared with your account appear here."))
+                            EmptyPageView("No Partners")
                                 .padding(.top, 60)
                         } else {
                             LazyVStack(spacing: 10) {
@@ -93,7 +125,7 @@ struct SharedSectionView: View {
                         }
                     case .links:
                         if sharedLinks.isEmpty {
-                            ContentUnavailableView("No Shared Links", systemImage: "link", description: Text("Public links you create in Immich appear here."))
+                            EmptyPageView("No Shared Links")
                                 .padding(.top, 60)
                         } else {
                             LazyVStack(spacing: 10) {
@@ -147,19 +179,23 @@ struct SharedSectionView: View {
                 }
             }
         }
-        .task {
-            await loadAll()
+    }
+
+    private func loadSharedAlbums() async {
+        // Immich v3+ ignores the `shared` query and returns every album, so filter here too.
+        if let list = try? await appState.apiClient.fetchAlbums(shared: true) {
+            let shared = list.filter { $0.shared != false }
+            if shared != sharedAlbums { sharedAlbums = shared }
         }
     }
 
     private func loadAll() async {
         isLoading = true
         defer { isLoading = false }
-        async let a = try? appState.apiClient.fetchAlbums(shared: true)
+        async let a: Void = loadSharedAlbums()
         async let p = try? appState.apiClient.fetchPartners(direction: "shared-by")
         async let l = try? appState.apiClient.fetchSharedLinks()
-        let (sa, sp, sl) = await (a, p, l)
-        if let sa { sharedAlbums = sa }
+        let (_, sp, sl) = await (a, p, l)
         if let sp { partners = sp }
         if let sl { sharedLinks = sl }
     }

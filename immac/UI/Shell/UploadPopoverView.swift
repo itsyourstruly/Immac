@@ -4,6 +4,8 @@ import AppKit
 struct UploadPopoverView: View {
     @Bindable var uploadManager: UploadManager
     let onSelectMedia: () -> Void
+    let onRestore: (UUID, String) -> Void
+    let onShowInLibrary: (String) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -49,12 +51,35 @@ struct UploadPopoverView: View {
                             UploadQueueRow(
                                 item: item,
                                 onCancel: { uploadManager.cancelItem(id: item.id) },
-                                onRetry: { uploadManager.retryItem(id: item.id) }
+                                onRetry: { uploadManager.retryItem(id: item.id) },
+                                onRestore: { onRestore(item.id, $0) },
+                                onShowInLibrary: onShowInLibrary
                             )
                         }
                     }
                 }
                 .frame(maxHeight: 280)
+
+                if let title = uploadManager.albumButtonTitle {
+                    HStack {
+                        if let error = uploadManager.albumError {
+                            Text(error)
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                        Button {
+                            Task { await uploadManager.addFinishedToAlbum() }
+                        } label: {
+                            Label(title, systemImage: "rectangle.stack.badge.plus")
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .controlSize(.small)
+                        .disabled(uploadManager.isAddingToAlbum)
+                    }
+                }
             }
         }
         .padding(14)
@@ -66,6 +91,10 @@ private struct UploadQueueRow: View {
     let item: UploadQueueItem
     let onCancel: () -> Void
     let onRetry: () -> Void
+    let onRestore: (String) -> Void
+    let onShowInLibrary: (String) -> Void
+
+    @State private var isHovering = false
 
     var body: some View {
         HStack(spacing: 10) {
@@ -88,10 +117,18 @@ private struct UploadQueueRow: View {
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(item.filename)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                HStack(spacing: 4) {
+                    Text(item.filename)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if item.liveVideoURL != nil {
+                        Image(systemName: "livephoto")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .help("Live Photo")
+                    }
+                }
 
                 if item.status == .uploading {
                     ProgressView(value: item.progress)
@@ -99,10 +136,19 @@ private struct UploadQueueRow: View {
                 }
 
                 HStack(spacing: 6) {
-                    Text(item.status.label)
-                        .font(.caption2)
-                        .foregroundStyle(statusColor)
-                        .lineLimit(1)
+                    if isHovering, item.status == .duplicate, let assetId = item.uploadedAssetId {
+                        Button(item.isDuplicateTrashed ? "Restore from trash?" : "Show in library") {
+                            if item.isDuplicateTrashed { onRestore(assetId) } else { onShowInLibrary(assetId) }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.blue)
+                    } else {
+                        Text(item.isDuplicateTrashed ? "Skipped, in Trash" : item.status.label)
+                            .font(.caption2)
+                            .foregroundStyle(statusColor)
+                            .lineLimit(1)
+                    }
                     Spacer()
                     Text(ByteCountFormatter.string(fromByteCount: item.fileSize, countStyle: .file))
                         .font(.caption2.monospacedDigit())
@@ -132,6 +178,8 @@ private struct UploadQueueRow: View {
             }
         }
         .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .onHover { isHovering = $0 }
     }
 
     private var statusColor: Color {

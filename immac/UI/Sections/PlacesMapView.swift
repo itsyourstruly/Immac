@@ -4,7 +4,8 @@ import CoreLocation
 
 struct PlacesMapView: View {
     @Bindable var appState: AppState
-    @State private var markers: [MapMarkerDTO] = []
+    @State private var loadedMarkers: [MapMarkerDTO] = []
+    private var markers: [MapMarkerDTO] { loadedMarkers.filter { appState.isCurrent($0.id) } }
     @State private var selectedMarker: MapMarkerDTO?
     @State private var previewImage: NSImage?
     @State private var position: MapCameraPosition = .automatic
@@ -44,7 +45,7 @@ struct PlacesMapView: View {
                     .padding(18)
             }
 
-            if let marker = selectedMarker {
+            if let marker = selectedMarker, appState.isCurrent(marker.id) {
                 HStack(spacing: 12) {
                     Group {
                         if let previewImage {
@@ -102,9 +103,12 @@ struct PlacesMapView: View {
         }
         .task {
             isLoading = true
-            defer { isLoading = false }
-            if let fetched = try? await appState.apiClient.fetchMapMarkers() {
-                markers = fetched
+            await appState.loadAndFollow { changes in
+                changes.hasDetails || !changes.added.isEmpty || !changes.restored.isEmpty
+            } load: { _ in
+                defer { isLoading = false }
+                let fetched = try await appState.apiClient.fetchMapMarkers()
+                if fetched != loadedMarkers { loadedMarkers = fetched }
             }
         }
     }
