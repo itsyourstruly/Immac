@@ -214,6 +214,19 @@ final class AppSettings {
         didSet { defaults.set(pauseOnLowPowerOrConstrained, forKey: Keys.pauseOnLowPowerOrConstrained) }
     }
 
+    /// The library is a location in Finder's sidebar.
+    var showInFinder: Bool {
+        didSet { defaults.set(showInFinder, forKey: Keys.showInFinder) }
+    }
+
+    var finderFolders: FinderFolders {
+        didSet { defaults.set(finderFolders.rawValue, forKey: Keys.finderFolders) }
+    }
+
+    var allowDeletionInFinder: Bool {
+        didSet { defaults.set(allowDeletionInFinder, forKey: Keys.allowDeletionInFinder) }
+    }
+
     var runInBackground: Bool {
         didSet { defaults.set(runInBackground, forKey: Keys.runInBackground) }
     }
@@ -367,6 +380,9 @@ final class AppSettings {
         static let backgroundSyncMinutes = "pref.backgroundSyncMinutes"
         static let pauseOnLowPowerOrConstrained = "pref.pauseOnLowPowerOrConstrained"
         static let runInBackground = "pref.runInBackground"
+        static let showInFinder = "pref.showInFinder"
+        static let finderFolders = "pref.finderFolders"
+        static let allowDeletionInFinder = "pref.allowDeletionInFinder"
         static let showMenuBarIcon = "pref.showMenuBarIcon"
         static let hideDockIcon = "pref.hideDockIcon"
         static let dropPopupEnabled = "pref.dropPopupEnabled"
@@ -410,6 +426,9 @@ final class AppSettings {
         self.backgroundSyncMinutes = defaults.object(forKey: Keys.backgroundSyncMinutes) as? Double ?? 15
         self.pauseOnLowPowerOrConstrained = defaults.object(forKey: Keys.pauseOnLowPowerOrConstrained) as? Bool ?? true
         self.runInBackground = defaults.object(forKey: Keys.runInBackground) as? Bool ?? false
+        self.showInFinder = defaults.object(forKey: Keys.showInFinder) as? Bool ?? false
+        self.finderFolders = defaults.string(forKey: Keys.finderFolders).flatMap(FinderFolders.init) ?? .months
+        self.allowDeletionInFinder = defaults.object(forKey: Keys.allowDeletionInFinder) as? Bool ?? false
         self.showMenuBarIcon = defaults.object(forKey: Keys.showMenuBarIcon) as? Bool ?? true
         self.hideDockIcon = defaults.object(forKey: Keys.hideDockIcon) as? Bool ?? false
         self.dropPopupEnabled = defaults.object(forKey: Keys.dropPopupEnabled) as? Bool ?? false

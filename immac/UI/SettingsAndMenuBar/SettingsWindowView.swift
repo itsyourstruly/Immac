@@ -313,6 +313,53 @@ private struct BackgroundMenuBarSettingsTab: View {
             dropPopupSection
 
             Section("Finder") {
+                Toggle(
+                    "Show Library in Finder",
+                    isOn: Binding(
+                        get: { appState.settings.showInFinder },
+                        set: {
+                            appState.settings.showInFinder = $0
+                            appState.updateFinderLocation()
+                        }
+                    )
+                )
+                finderStatus
+                Text("Adds your Immich library to Finder's sidebar, under Locations. Files download when you open them. Drop photos or videos into Library or an album to upload them. It also works while immac is closed.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if appState.settings.showInFinder {
+                    Picker(
+                        "Organize into Folders",
+                        selection: Binding(
+                            get: { appState.settings.finderFolders },
+                            set: {
+                                appState.settings.finderFolders = $0
+                                appState.updateFinderLocation()
+                            }
+                        )
+                    ) {
+                        Text("None").tag(FinderFolders.oneList)
+                        Text("Year + Month").tag(FinderFolders.months)
+                        Text("Year").tag(FinderFolders.years)
+                    }
+                    Text("How photos are sorted in Library. Finder may be slow to show a folder with many thousands of photos.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Toggle(
+                        "Allow Deletion",
+                        isOn: Binding(
+                            get: { appState.settings.allowDeletionInFinder },
+                            set: {
+                                appState.settings.allowDeletionInFinder = $0
+                                appState.updateFinderLocation()
+                            }
+                        )
+                    )
+                    Text("Deleting a photo in Library moves it to Immich's Trash. In an album or Favorites, it's only taken out of there. Folders can't be deleted.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 LabeledContent("Right-Click Menu") {
                     Button("Open System Settings") {
                         if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension?Services") {
@@ -326,6 +373,40 @@ private struct BackgroundMenuBarSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private var finderStatus: some View {
+        let location = appState.finderLocation
+        switch location.state {
+        case .turningOn, .turningOff:
+            LabeledContent(location.state == .turningOn ? "Adding to Finder…" : "Removing from Finder…") {
+                ProgressView().controlSize(.small)
+            }
+        case .needsApproval:
+            LabeledContent {
+                Button("Open in Finder") { location.openInFinder() }
+            } label: {
+                Text("macOS needs your OK once. Open immac in Finder's sidebar and click Enable.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        case .failed(let problem):
+            LabeledContent {
+                Button("Try Again") { appState.updateFinderLocation() }
+            } label: {
+                Text(problem)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        case .off, .on:
+            EmptyView()
+        }
+        if location.keptFiles != nil {
+            LabeledContent("Some files you dropped in Finder weren't uploaded yet.") {
+                Button("Show Files") { location.showKeptFiles() }
+            }
+        }
     }
 
     @ViewBuilder

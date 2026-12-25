@@ -20,12 +20,46 @@
     },
   ],
   "files": [
-    { "kind": "folder", "path": "immac", "target-membership": [ "immac" ] },
     {
+      "kind": "folder",
+      "path": "immac",
+      "target-membership": [
+        "immac",
+      ],
+      "membership-exceptions": [
+        {
+          "target": "immacFinder",
+          "inclusions": [
+            "Core/Finder/FinderLink.swift",
+            "Core/Networking/ImmichAPIClient.swift",
+            "Core/Networking/ImmichDTOs.swift",
+            "Core/Security/KeychainManager.swift",
+            "Core/Sync/OwnChanges.swift",
+            "Core/Transfers/DownloadProbe.swift",
+            "Core/Upload/StreamingUploadBuilder.swift",
+          ],
+        },
+      ],
+    }, {
+      "kind": "folder",
+      "path": "immacFinder",
+      "target-membership": [
+        "immacFinder",
+      ],
+      "membership-exceptions": [
+        {
+          "target": "immacFinder",
+          "exclusions": [
+            "Info.plist",
+          ],
+        },
+      ],
+    }, {
       "kind": "group",
       "name": "Products",
       "children": [
         { "path": "<PRODUCTS>/immac.app", "id": "F042B97A30DB1C1600B59314", "type": "wrapper.application", "index": false },
+        { "path": "<PRODUCTS>/immacFinder.appex", "id": "F042B97A30DB1C1600B59315", "type": "wrapper.app-extension", "index": false, "target-membership": [ { "build-phase": "immac/copy/Embed Foundation Extensions", "code-sign-on-copy": true, "header-preservation": "remove-on-copy" } ] },
       ],
     },
   ],
@@ -35,10 +69,18 @@
       "id": "F042B97930DB1C1600B59314",
       "product": "Products/immac.app",
       "product-type": "application",
+      "dependencies": [
+        "immacFinder",
+      ],
       "build-phases": [
         "compile-sources",
         "frameworks",
         "resources",
+        {
+          "kind": "copy",
+          "name": "Embed Foundation Extensions",
+          "bundle-base-path": "plugins-directory",
+        },
       ],
       "package-product-members": [
         {
@@ -48,7 +90,7 @@
         },
       ],
       "build-settings": {
-        "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon4",
+        "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon5",
         "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME": "AccentColor",
         "ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS": "YES",
         "CODE_SIGN_STYLE": "Automatic",
@@ -73,6 +115,52 @@
         "PRODUCT_BUNDLE_IDENTIFIER": "amo.immac",
         "PRODUCT_NAME": "$(TARGET_NAME)",
         "REGISTER_APP_GROUPS": "YES",
+        "STRING_CATALOG_GENERATE_SYMBOLS": "YES",
+        "SWIFT_APPROACHABLE_CONCURRENCY": "YES",
+        "SWIFT_EMIT_LOC_STRINGS": "YES",
+        "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY": "YES",
+        "SWIFT_VERSION": "6.0",
+      },
+    }, {
+      "name": "immacFinder",
+      "id": "F042B97930DB1C1600B59315",
+      "product": "Products/immacFinder.appex",
+      "product-type": "app-extension",
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+        "resources",
+      ],
+      "package-product-members": [
+        {
+          "package": "GRDB.swift",
+          "product-name": "GRDB",
+          "build-phase": { "build-phase": "frameworks" },
+        },
+      ],
+      "build-settings": {
+        "APPLICATION_EXTENSION_API_ONLY": "YES",
+        "CODE_SIGN_ENTITLEMENTS": "immacFinder/immacFinder.entitlements",
+        "CODE_SIGN_STYLE": "Automatic",
+        "CURRENT_PROJECT_VERSION": "1",
+        "DEVELOPMENT_TEAM": "674BLKXUR9",
+        "ENABLE_APP_SANDBOX": "YES",
+        "ENABLE_HARDENED_RUNTIME": "YES",
+        "ENABLE_OUTGOING_NETWORK_CONNECTIONS": "YES",
+        "ENABLE_USER_SELECTED_FILES": "readonly",
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "INFOPLIST_FILE": "immacFinder/Info.plist",
+        "INFOPLIST_KEY_CFBundleDisplayName": "Immich",
+        "INFOPLIST_KEY_NSHumanReadableCopyright": "",
+        "LD_RUNPATH_SEARCH_PATHS": [
+          "$(inherited)",
+          "@executable_path/../Frameworks",
+          "@executable_path/../../../../Frameworks",
+        ],
+        "MARKETING_VERSION": "1.0",
+        "PRODUCT_BUNDLE_IDENTIFIER": "amo.immac.finder",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "SKIP_INSTALL": "YES",
         "STRING_CATALOG_GENERATE_SYMBOLS": "YES",
         "SWIFT_APPROACHABLE_CONCURRENCY": "YES",
         "SWIFT_EMIT_LOC_STRINGS": "YES",

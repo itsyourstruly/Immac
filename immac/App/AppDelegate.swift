@@ -127,6 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         appState.onCredentialsChanged = { [weak self] _ in
             self?.reconfigureServices()
+            self?.appState?.updateFinderLocation()
         }
         appState.onSyncSettingsChanged = { [weak self] in
             self?.reconfigureServices()
@@ -169,7 +170,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             activeObserver = NotificationCenter.default.addObserver(
                 forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
             ) { [weak self] _ in
-                Task { @MainActor in self?.appState?.becameActive() }
+                Task { @MainActor in
+                    self?.appState?.becameActive()
+                    self?.appState?.finderLocation.appBecameActive()
+                }
             }
         }
 

@@ -652,7 +652,9 @@ actor ImmichAPIClient {
     }
 
     /// The format of the file that a download of the edited version would give, without downloading it.
-    func editedFileExtension(assetId: String) async throws -> String? {
+    func editedFileExtension(assetId: String) async throws -> String? { try await editedFile(assetId: assetId)?.format }
+
+    func editedFile(assetId: String) async throws -> (format: String, size: Int64?)? {
         let request = try makeRequest(
             path: "assets/\(assetId)/original", method: "HEAD", queryItems: [URLQueryItem(name: "edited", value: "true")], timeout: 10
         )
@@ -660,7 +662,7 @@ actor ImmichAPIClient {
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
               http.value(forHTTPHeaderField: "Content-Disposition") != nil, let name = http.suggestedFilename else { return nil }
         let format = (name as NSString).pathExtension
-        return format.isEmpty ? nil : format
+        return format.isEmpty ? nil : (format, http.expectedContentLength > 0 ? http.expectedContentLength : nil)
     }
 
     /// Downloads to a temporary file. If the server refuses, the error says why.

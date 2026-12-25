@@ -351,6 +351,8 @@ struct AssetResponseDTO: Codable, Sendable, Equatable, Identifiable {
     let tags: [TagDTO]?
     let hasMetadata: Bool?
     let resized: Bool?
+    /// Cropped or turned in Immich, which keeps the original file. Immich v3 and later.
+    var isEdited: Bool?
 
     init(
         id: String, deviceAssetId: String?, ownerId: String?, deviceId: String?,
@@ -396,7 +398,7 @@ struct AssetResponseDTO: Codable, Sendable, Equatable, Identifiable {
         case id, deviceAssetId, ownerId, deviceId, type, originalPath, originalFileName, originalMimeType
         case thumbhash, fileCreatedAt, fileModifiedAt, localDateTime, updatedAt
         case isFavorite, isArchived, isTrashed, visibility, duration, livePhotoVideoId
-        case width, height, checksum, stack, exifInfo, people, tags, hasMetadata, resized
+        case width, height, checksum, stack, exifInfo, people, tags, hasMetadata, resized, isEdited
     }
 
     init(from decoder: Decoder) throws {
@@ -448,6 +450,7 @@ struct AssetResponseDTO: Codable, Sendable, Equatable, Identifiable {
         people = try? c.decodeIfPresent([PersonDTO].self, forKey: .people)
         tags = try? c.decodeIfPresent([TagDTO].self, forKey: .tags)
         hasMetadata = try? c.decodeIfPresent(Bool.self, forKey: .hasMetadata)
+        isEdited = try? c.decodeIfPresent(Bool.self, forKey: .isEdited)
         resized = try? c.decodeIfPresent(Bool.self, forKey: .resized)
     }
 }
@@ -1203,8 +1206,10 @@ struct MetadataSearchRequest: Codable, Sendable {
     var isArchived: Bool?
     var personIds: [String]?
     var tagIds: [String]?
+    var albumIds: [String]?
     var takenAfter: String?
     var takenBefore: String?
+    var updatedAfter: String?
     var visibility: String?
     var withExif: Bool = true
     var page: Int = 1
@@ -1645,5 +1650,58 @@ enum MediaFormatting {
             return monthKey
         }
         return "\(monthNames[month - 1]) \(year)"
+    }
+}
+
+// MARK: - Edits
+
+/// The steps Immich keeps for a photo it edits itself.
+struct AssetEditsDTO: Codable, Sendable {
+    let edits: [AssetEditDTO]
+}
+
+/// One step of a non-destructive edit stored by Immich.
+enum AssetEditDTO: Codable, Equatable, Sendable {
+    case crop(x: Int, y: Int, width: Int, height: Int)
+    case rotate(angle: Int)
+    case mirror(axis: String)
+
+    private enum Keys: String, CodingKey { case action, parameters }
+    private enum Parameters: String, CodingKey { case x, y, width, height, angle, axis }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: Keys.self)
+        let values = try container.nestedContainer(keyedBy: Parameters.self, forKey: .parameters)
+        // Immich 2 may send these numbers with decimals.
+        func number(_ key: Parameters) throws -> Int { Int(try values.decode(Double.self, forKey: key).rounded()) }
+        switch try container.decode(String.self, forKey: .action) {
+        case "crop":
+            self = .crop(x: try number(.x), y: try number(.y), width: try number(.width), height: try number(.height))
+        case "rotate":
+            self = .rotate(angle: try number(.angle))
+        case "mirror":
+            self = .mirror(axis: try values.decode(String.self, forKey: .axis))
+        case let other:
+            throw DecodingError.dataCorruptedError(forKey: .action, in: container, debugDescription: "Unknown edit \(other)")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: Keys.self)
+        var values = container.nestedContainer(keyedBy: Parameters.self, forKey: .parameters)
+        switch self {
+        case let .crop(x, y, width, height):
+            try container.encode("crop", forKey: .action)
+            try values.encode(x, forKey: .x)
+            try values.encode(y, forKey: .y)
+            try values.encode(width, forKey: .width)
+            try values.encode(height, forKey: .height)
+        case let .rotate(angle):
+            try container.encode("rotate", forKey: .action)
+            try values.encode(angle, forKey: .angle)
+        case let .mirror(axis):
+            try container.encode("mirror", forKey: .action)
+            try values.encode(axis, forKey: .axis)
+        }
     }
 }

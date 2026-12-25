@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionFileProviderDocumentGroup</key>
+		<string>$(TeamIdentifierPrefix)amo.immac</string>
+		<key>NSExtensionFileProviderSupportsEnumeration</key>
+		<true/>
+		<key>NSFileProviderUserInteractions</key>
+		<array>
+			<dict>
+				<key>ActivationRule</key>
+				<string>action == "MoveOut"</string>
+				<key>Alert</key>
+				<dict>
+					<key>LocalizedTitle</key>
+					<dict>
+						<key>NSStringFormat</key>
+						<string>Photos can’t be moved out of your Immich library.</string>
+					</dict>
+					<key>LocalizedSubTitle</key>
+					<dict>
+						<key>NSStringFormat</key>
+						<string>Hold Option while you drag to make a copy instead.</string>
+					</dict>
+					<key>RecoveryOptions</key>
+					<dict>
+						<key>Continue</key>
+						<false/>
+					</dict>
+				</dict>
+			</dict>
+			<dict>
+				<key>ActivationRule</key>
+				<string>action IN {"Move", "Copy", "CopyIn"} AND destinationItem.userInfo.takes IN {"deleted", "nothing"}</string>
+				<key>Alert</key>
+				<dict>
+					<key>LocalizedTitle</key>
+					<dict>
+						<key>NSStringFormat</key>
+						<string>Photos can’t be put into this folder.</string>
+					</dict>
+					<key>LocalizedSubTitle</key>
+					<dict>
+						<key>NSStringFormat</key>
+						<string>Drop photos into Library or an album instead.</string>
+					</dict>
+					<key>RecoveryOptions</key>
+					<dict>
+						<key>Continue</key>
+						<false/>
+					</dict>
+				</dict>
+			</dict>
+			<dict>
+				<key>ActivationRule</key>
+				<string>action == "MoveIn" AND destinationItem.userInfo.takes == "nothing"</string>
+				<key>Alert</key>
+				<dict>
+					<key>LocalizedTitle</key>
+					<dict>
+						<key>NSStringFormat</key>
+						<string>Photos can’t be put into this folder.</string>
+					</dict>
+					<key>LocalizedSubTitle</key>
+					<dict>
+						<key>NSStringFormat</key>
+						<string>Drop photos into Library or an album instead.</string>
+					</dict>
+					<key>RecoveryOptions</key>
+					<dict>
+						<key>Continue</key>
+						<false/>
+					</dict>
+				</dict>
+			</dict>
+			<dict>
+				<key>ActivationRule</key>
+				<string>action == "MoveIn" AND destinationItem.userInfo.takes == "deleted"</string>
+				<key>Alert</key>
+				<dict>
+					<key>LocalizedTitle</key>
+					<dict>
+						<key>NSStringFormat</key>
+						<string>Only photos that you deleted from here can be put back.</string>
+					</dict>
+					<key>LocalizedSubTitle</key>
+					<dict>
+						<key>NSStringFormat</key>
+						<string>Drop new photos into Library or an album instead.</string>
+					</dict>
+					<key>LocalizedRecoveryOptions</key>
+					<dict>
+						<key>Continue</key>
+						<string>Put Back</string>
+					</dict>
+				</dict>
+			</dict>
+		</array>
+		<key>NSExtensionPointIdentifier</key>
+		<string>com.apple.fileprovider-nonui</string>
+		<key>NSExtensionPrincipalClass</key>
+		<string>$(PRODUCT_MODULE_NAME).FinderExtension</string>
+	</dict>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
+</dict>
+</plist>

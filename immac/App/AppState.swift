@@ -355,6 +355,9 @@ final class AppState {
     var onOpenSettings: (() -> Void)?
     var onSelectAllRequested: (() -> Void)?
 
+    /// Does nothing until the person turns it on.
+    let finderLocation = FinderLocation()
+
     /// Set once the app's services run. Not used in the self-test.
     @ObservationIgnored var realtime: ImmichWebSocketClient?
 
@@ -822,6 +825,24 @@ final class AppState {
         onCredentialsChanged?(nil)
     }
 
+    /// Matches the location in Finder to the setting and the sign-in.
+    func updateFinderLocation() {
+        guard settings.showInFinder else { return finderLocation.update(nil) }
+        guard let credentials else {
+            // A sign-in that ran out leaves the location waiting for the next one, and only signing out removes it
+            if !isRejectedByServer { finderLocation.update(nil) }
+            return
+        }
+        var known = credentials
+        known.userId = known.userId ?? currentUser?.id
+        let deletes = settings.allowDeletionInFinder
+        finderLocation.update(FinderAccount(credentials: known, deviceId: settings.deviceId, abilities: FinderAbilities(
+            canUpload: capabilities.canUpload, canAddToAlbums: capabilities.canAddToAlbums, canTrash: deletes && capabilities.canDelete,
+            canRemoveFromAlbums: deletes && capabilities.can("albumAsset.delete"), canUnfavorite: deletes && capabilities.canUpdate,
+            folders: settings.finderFolders
+        )))
+    }
+
     /// Asks for the storage figures once uploads and deletions have settled, and once for all of them.
     func storageChanged() {
         isStorageStale = true
@@ -971,6 +992,7 @@ final class AppState {
             isRejectedByServer = false
             hasSucceeded = true
             hasNews = !result.changes.isEmpty
+            if hasNews || isCatchUp { finderLocation.libraryChanged() }
             if result.isNews { onLibraryNews?() }
             let hasNewRows = result.changes.hasNewRows || result.changes.isUnknown || !trashedDuringSync.isEmpty
             if !trashedDuringSync.isEmpty { try? database?.markAssetsTrashed(ids: Array(trashedDuringSync), trashed: true) }
