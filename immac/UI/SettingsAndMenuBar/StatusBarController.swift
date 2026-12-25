@@ -73,12 +73,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     /// How full the photo is shown, which follows the transfers in small steps.
     private var fillStep = 0
     private var isDropTarget = false
+    private var news = LibraryNews()
     private var shownIcon: MenuBarIcon?
     private var followTask: Task<Void, Never>?
     private var doneTask: Task<Void, Never>?
     private var disconnectTask: Task<Void, Never>?
     private var fillTask: Task<Void, Never>?
     private var speedTask: Task<Void, Never>?
+    private var newsTask: Task<Void, Never>?
     private var appearanceObserver: NSKeyValueObservation?
 
     private let syncMenuItem = NSMenuItem(title: "Sync Now", action: #selector(handleSyncNow), keyEquivalent: "")
@@ -122,6 +124,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             stopFollowing()
             appearanceObserver = nil
             shownIcon = nil
+            isDropTarget = false
         }
     }
 
@@ -156,13 +159,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         isFollowing = true
         let uploads = appState.uploadManager.parts, downloads = appState.downloads.parts
         (uploadRun, downloadRun, combinedRun) = (TransferRun(uploads), TransferRun(downloads), TransferRun(uploads + downloads))
+        appState.onLibraryNews = { [weak self] in self?.showNews() }
         follow()
     }
 
     func stopFollowing() {
         isFollowing = false
-        for task in [followTask, doneTask, disconnectTask, fillTask, speedTask] { task?.cancel() }
-        (followTask, doneTask, disconnectTask, fillTask, speedTask) = (nil, nil, nil, nil, nil)
+        for task in [followTask, doneTask, disconnectTask, fillTask, speedTask, newsTask] { task?.cancel() }
+        (followTask, doneTask, disconnectTask, fillTask, speedTask, newsTask) = (nil, nil, nil, nil, nil, nil)
+        appState.onLibraryNews = nil
+        news = LibraryNews()
         isDisconnected = false
         refreshTimer?.invalidate()
         refreshTimer = nil
@@ -227,6 +233,21 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
+    /// More of it while it shows keeps it there.
+    private func showNews() {
+        news.arrive(at: Date(), canShow: status == .idle || status == .updated)
+        guard news.isShown else { return }
+        updateIcon()
+        newsTask?.cancel()
+        newsTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(LibraryNews.showTime))
+            guard !Task.isCancelled, let self else { return }
+            self.newsTask = nil
+            self.news.end()
+            self.updateIcon()
+        }
+    }
+
     private func scheduleFollow() {
         guard isFollowing, followTask == nil else { return }
         followTask = Task { [weak self] in
@@ -285,7 +306,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             if downloadRun.state == .done { kinds.insert(.download) }
             return .done(kinds)
         }
-        return MenuBarActivity.missingText(Self.names(of: missingFolders)).map(MenuBarStatus.missingFolder) ?? .idle
+        return MenuBarActivity.missingText(Self.names(of: missingFolders)).map(MenuBarStatus.missingFolder) ?? (news.isShown ? .updated : .idle)
     }
 
     private func updateIcon() {
@@ -307,6 +328,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             case .disconnected: look = .disconnected
             case .done: look = .done
             case .missingFolder: look = .missingFolder
+            case .updated: look = .updated
             case .running, .idle: look = .idle
             }
         }

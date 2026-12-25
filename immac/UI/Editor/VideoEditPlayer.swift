@@ -35,6 +35,7 @@ final class VideoEditPlayer {
     isolated deinit {
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         player.pause()
+        player.replaceCurrentItem(with: nil)
     }
 
     private func tick(_ time: Double) {
@@ -121,6 +122,10 @@ struct VideoEditStage: NSViewRepresentable {
         view.show(edit, in: frame)
     }
 
+    static func dismantleNSView(_ view: StageView, coordinator: ()) {
+        view.video.player = nil
+    }
+
     final class StageView: NSView {
         let video = AVPlayerLayer()
 
@@ -169,7 +174,6 @@ struct VideoTrimBar: View {
     @State private var dragged: Part?
     @State private var hovered: Part?
 
-    static let height: CGFloat = 56
     private static let grip: CGFloat = 11
 
     var body: some View {
@@ -193,7 +197,7 @@ struct VideoTrimBar: View {
                 .help("Length of the edited video")
         }
         .padding(.horizontal, 12)
-        .frame(height: Self.height)
+        .frame(height: PhotoCropView.barHeight)
         .frame(maxWidth: 720)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }

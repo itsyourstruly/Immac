@@ -87,37 +87,31 @@ struct HeroMediaViewerOverlay: View {
     @State private var loadedQuality: Int = 0 // 0=placeholder, 1=thumb, 2=preview, 3=original
     /// The `viewerContentRevision` that `displayImage` belongs to.
     @State private var displayedRevision: Int
+    @State private var images: ViewerImages
+    /// How large the original on screen was asked to be, or 0 while it is the preview.
+    @State private var originalPixels = 0
+    @State private var sharpeningTo = 0
+    @State private var sharpening: Task<Void, Never>?
+    @State private var resizing: Task<Void, Never>?
+    @Environment(\.displayScale) private var displayScale
 
     init(appState: AppState, namespace: Namespace.ID) {
         self.appState = appState
         self.namespace = namespace
         self._displayedRevision = State(initialValue: appState.viewerContentRevision)
-        if let asset = appState.currentViewerAsset {
-            let (initial, quality) = Self.immediateCachedImage(for: asset, cache: appState.imageCache)
-            self._displayImage = State(initialValue: initial)
-            self._loadedQuality = State(initialValue: quality)
-        } else {
-            self._displayImage = State(initialValue: nil)
-            self._loadedQuality = State(initialValue: 0)
-        }
-    }
-
-    private static func immediateCachedImage(for asset: AssetRecord, cache: ImageCacheManager) -> (NSImage?, Int) {
-        if let cachedPreview = cache.latestMemoryImage(
-            assetId: asset.id,
-            variant: .preview,
-            thumbhash: asset.thumbhash
-        ) {
-            return (cachedPreview, 2)
-        }
-        if let cachedThumb = cache.latestMemoryImage(
-            assetId: asset.id,
-            variant: .thumbnail,
-            thumbhash: asset.thumbhash
-        ) {
-            return (cachedThumb, 1)
-        }
-        return (ThumbHashDecoder.image(from: asset.thumbhash), 0)
+        // Already open when the window comes back
+        let isOpen = appState.heroPhase == .open
+        self._animProgress = State(initialValue: isOpen ? 1 : 0)
+        self._isOpenAnimationSettled = State(initialValue: isOpen)
+        let start = appState.viewerStart ?? {
+            let images = ViewerImages(cache: appState.imageCache, bridge: appState.gridBridge)
+            let (image, quality) = appState.currentViewerAsset.map { images.immediate(for: $0, withPreviewFromDisk: isOpen) } ?? (nil, 0)
+            return AppState.ViewerStart(images: images, image: image, quality: quality)
+        }()
+        appState.viewerStart = start
+        self._images = State(initialValue: start.images)
+        self._displayImage = State(initialValue: start.image)
+        self._loadedQuality = State(initialValue: start.quality)
     }
 
     // Cursor-anchored zoom & low-sensitivity pan state
@@ -158,6 +152,9 @@ struct HeroMediaViewerOverlay: View {
     @State private var magnifyMonitor: Any?
     @State private var liveTextController = LiveTextController()
     @State private var isDraggingLiveText: Bool = false
+    @State private var shownAssetId: String?
+    /// When the open photo last changed.
+    @State private var lastStep = Date.distantPast
 
     private var pullDismissScale: CGFloat {
         guard pullOffset.height > 0 else { return 1.0 }
@@ -172,14 +169,13 @@ struct HeroMediaViewerOverlay: View {
     var body: some View {
         GeometryReader { geo in
             if let asset = appState.currentViewerAsset, appState.isViewerVisible {
-                let inspectorInset: CGFloat = (appState.isSidePanelOpen && animProgress > 0.5) ? 316 : 0
-                let mediaContainerSize = CGSize(width: max(200, geo.size.width - inspectorInset), height: geo.size.height)
+                let mediaContainerSize = CGSize(width: max(200, geo.size.width), height: geo.size.height)
                 // Edge-to-edge aspect-fitted rect (zero margins!)
                 // While editing, the photo sits exactly where the crop frame will draw it, so it moves only once.
                 let isEditing = appState.photoEditor != nil && animProgress > 0.5
                 let fitted = HeroGeometry.fittedRect(
                     aspectRatio: asset.aspectRatio,
-                    in: isEditing ? PhotoCropView.photoArea(in: mediaContainerSize, isVideo: asset.isVideo) : mediaContainerSize,
+                    in: isEditing ? PhotoCropView.photoArea(in: mediaContainerSize, hasBar: appState.photoEditor?.hasBottomBar == true) : mediaContainerSize,
                     padding: isEditing ? PhotoCropView.margin : 0
                 )
                 let source = appState.heroSourceRect != .zero
@@ -199,7 +195,7 @@ struct HeroMediaViewerOverlay: View {
 
                     // Edge-to-edge unobstructed media canvas (stays 100% opaque while gliding straight into hidden tile slot!)
                     ZStack {
-                        let resolvedImage = displayImage ?? Self.immediateCachedImage(for: asset, cache: appState.imageCache).0
+                        let resolvedImage = displayImage ?? images.immediate(for: asset).image
                         if asset.isVideo && isOpenAnimationSettled && appState.heroPhase == .open {
                             AuthenticatedVideoPlayerView(
                                 asset: asset,
@@ -220,6 +216,9 @@ struct HeroMediaViewerOverlay: View {
                                     .resizable()
                                     .aspectRatio(contentMode: .fill)
                                     .frame(width: renderedW, height: renderedH)
+                                    // The area around it handles clicks. Taking part in that would keep a zoomed photo
+                                    // in memory after it left the screen.
+                                    .allowsHitTesting(false)
 
                                 if isPlayingLivePhoto, let livePlayer {
                                     AVPlayerLayerRepresentable(player: livePlayer)
@@ -386,14 +385,10 @@ struct HeroMediaViewerOverlay: View {
                                 )
                                 zoomScale = targetScale
                                 dragStartPan = panOffset
-                                if loadedQuality < 3 {
-                                    Task { await loadOriginal(for: asset) }
-                                }
                             }
                         }
                     }
-                    // Keep the media area against the left edge, so it sits beside the info panel
-                    // and pointer positions match the overlay's own coordinates.
+                    // Against the left edge, so pointer positions match the overlay's own coordinates
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                     // Subtle Left / Right Step Controls
@@ -410,7 +405,7 @@ struct HeroMediaViewerOverlay: View {
                                 ViewerStepButton(systemImage: "chevron.right", label: "Next", isPointerNear: nearbyArrow == 1) {
                                     step(by: 1)
                                 }
-                                .padding(.trailing, 6 + inspectorInset)
+                                .padding(.trailing, 6)
                             }
                         }
                         .frame(maxHeight: .infinity)
@@ -427,31 +422,13 @@ struct HeroMediaViewerOverlay: View {
                                 // With nothing changed, the same photo is right behind it and grows back on its own.
                                 .transition(.asymmetric(insertion: .opacity, removal: editor.hasChanges || editor.zoom > 1 || (editor.video.map { abs($0.currentTime - editor.startTime) > 0.1 } ?? false) ? .opacity : .identity))
                         }
-                        HStack {
-                            Spacer()
-                            PhotoEditSidebar(session: editor, appState: appState)
-                                .padding(.trailing, 12)
-                                .padding(.vertical, 14)
-                        }
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
-                    }
-
-                    // Slide-Over Info Inspector
-                    if appState.showInspector && animProgress > 0.5 {
-                        HStack {
-                            Spacer()
-                            AssetInfoInspectorView(asset: asset, appState: appState)
-                                .padding(.trailing, 12)
-                                .padding(.vertical, 14)
-                        }
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
                 }
                 .allowsHitTesting(appState.heroPhase != .dismissing)
                 .onChange(of: mediaContainerSize) { _, newSize in
                     latestViewportSize = newSize
                     latestFittedRect = HeroGeometry.fittedRect(aspectRatio: asset.aspectRatio, in: newSize, padding: 0)
-                    // Keep a zoomed photo within reach when the info panel opens, closes, or the window resizes
+                    // Keep a zoomed photo within reach when a sidebar opens, closes, or the window resizes
                     panOffset = HeroGeometry.clampedPan(
                         panOffset,
                         scale: zoomScale,
@@ -464,17 +441,57 @@ struct HeroMediaViewerOverlay: View {
                     latestViewportSize = mediaContainerSize
                     latestFittedRect = fitted
                     resetZoomAndPan()
+                    // Another photo took the place of one that was deleted or moved
+                    if let shownAssetId, shownAssetId != asset.id { showImmediately(asset) }
+                    images.keep(only: preparedNeighbors + [asset])
+                    // While flipping quickly, only the photo stopped at is loaded
+                    let isFlipping = Date().timeIntervalSince(lastStep) < 0.4
+                    lastStep = Date()
+                    if isFlipping {
+                        try? await Task.sleep(for: .milliseconds(200))
+                        guard !Task.isCancelled else { return }
+                    }
                     await loadProgressive(for: asset)
-                    await prefetchNeighbors()
+                    await prepareNeighbors()
                 }
                 .onAppear {
                     latestViewportSize = mediaContainerSize
                     latestFittedRect = fitted
-                    animProgress = 0
                     installEventMonitors()
-                    triggerOpenAnimation()
+                    if appState.heroPhase == .opening {
+                        animProgress = 0
+                        triggerOpenAnimation()
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeScreenProfileNotification)) { _ in
+                    images.forgetPreviews()
+                    if loadedQuality == 2 { Task { await loadPreview(for: asset) } }
+                    if loadedQuality == 3 { sharpen(asset, to: originalPixels) }
+                }
+                .onChange(of: zoomScale) { updateSharpness(for: asset) }
+                .onChange(of: fitPixels) {
+                    // The window grew or moved to a sharper screen, or a sidebar opened or closed. Loading the photo
+                    // again waits until it has its new size.
+                    resizing?.cancel()
+                    resizing = Task {
+                        try? await Task.sleep(for: .milliseconds(350))
+                        guard !Task.isCancelled, let asset = appState.currentViewerAsset else { return }
+                        if loadedQuality == 2 { await loadPreview(for: asset) }
+                        guard !Task.isCancelled, isCurrent(asset) else { return }
+                        updateSharpness(for: asset)
+                    }
+                }
+                .onChange(of: pullOffset == .zero, initial: true) { _, isInPlace in
+                    appState.isViewerPulled = !isInPlace
                 }
                 .onDisappear {
+                    resizing?.cancel()
+                    stopSharpening()
+                    if loadedQuality == 3 { images.retire(displayImage) }
+                    images.retireAll()
+                    displayImage = nil
+                    shownAssetId = nil
+                    loadedQuality = 0
                     cancelLivePhotoHold()
                     removeEventMonitors()
                 }
@@ -483,21 +500,18 @@ struct HeroMediaViewerOverlay: View {
                 }
                 .onChange(of: appState.viewerContentRevision) { _, revision in
                     guard let asset = appState.currentViewerAsset else { return }
-                    let (image, quality) = Self.immediateCachedImage(for: asset, cache: appState.imageCache)
-                    displayImage = image
-                    loadedQuality = quality
+                    images.forgetOriginal()
+                    showImmediately(asset)
                     displayedRevision = revision
                     Task { await loadProgressive(for: asset) }
                 }
                 .onChange(of: appState.viewerGeneration) { _, _ in
                     if appState.heroPhase == .opening {
                         if let asset = appState.currentViewerAsset {
-                            let (initial, quality) = Self.immediateCachedImage(for: asset, cache: appState.imageCache)
+                            showImmediately(asset)
                             var tx = Transaction()
                             tx.disablesAnimations = true
                             withTransaction(tx) {
-                                displayImage = initial
-                                loadedQuality = quality
                                 animProgress = 0
                                 isOpenAnimationSettled = false
                                 pullOffset = .zero
@@ -546,6 +560,10 @@ struct HeroMediaViewerOverlay: View {
     private func triggerDismissAnimation() {
         let token = appState.viewerGeneration
         pendingSwipeStep = 0
+        // The tile may have been made just now, and would be blurred until its thumbnail is there
+        if let asset = appState.currentViewerAsset, let displayImage, loadedQuality > 0 {
+            appState.gridBridge.stopgapProvider?(asset, displayImage)
+        }
         withAnimation(.spring(duration: 0.28, bounce: 0.0), completionCriteria: .removed) {
             animProgress = 0.0
             swipeOffset = 0
@@ -603,6 +621,7 @@ struct HeroMediaViewerOverlay: View {
         liveHoldTask?.cancel()
         liveHoldTask = nil
         livePlayer?.pause()
+        livePlayer?.replaceCurrentItem(with: nil)
         livePlayer = nil
         if isPlayingLivePhoto {
             withAnimation(.easeOut(duration: 0.16)) {
@@ -626,7 +645,7 @@ struct HeroMediaViewerOverlay: View {
             let neighbor = appState.viewerAssets[index]
             let rect = HeroGeometry.fittedRect(aspectRatio: neighbor.aspectRatio, in: containerSize)
             Group {
-                if let image = Self.immediateCachedImage(for: neighbor, cache: appState.imageCache).0 {
+                if let image = images.immediate(for: neighbor).image {
                     Image(nsImage: image)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
@@ -682,18 +701,18 @@ struct HeroMediaViewerOverlay: View {
         step(by: direction)
     }
 
-    private func prefetchNeighbors() async {
-        for delta in [1, -1] {
-            let index = appState.viewerCurrentIndex + delta
-            guard !Task.isCancelled, appState.viewerAssets.indices.contains(index) else { continue }
-            let neighbor = appState.viewerAssets[index]
-            guard Self.immediateCachedImage(for: neighbor, cache: appState.imageCache).1 < 2 else { continue }
-            _ = try? await appState.imageCache.loadImage(
-                assetId: neighbor.id,
-                variant: .preview,
-                thumbhash: neighbor.thumbhash,
-                maxPixelSize: 1800
-            )
+    /// The photos next to the open one, if they are loaded ahead of time.
+    private var preparedNeighbors: [AssetRecord] {
+        guard ViewerImages.preparesNeighbors else { return [] }
+        let index = appState.viewerCurrentIndex
+        return [index + 1, index - 1].filter(appState.viewerAssets.indices.contains).map { appState.viewerAssets[$0] }
+    }
+
+    private func prepareNeighbors() async {
+        let neighbors = preparedNeighbors
+        images.keep(only: neighbors + [appState.currentViewerAsset].compactMap(\.self))
+        for neighbor in neighbors where !Task.isCancelled {
+            _ = await images.loadPreview(for: neighbor, pixels: fitPixels)
         }
     }
 
@@ -719,19 +738,13 @@ struct HeroMediaViewerOverlay: View {
         resetZoomAndPan()
         appState.stepViewer(by: delta)
         if let next = appState.currentViewerAsset {
-            let (initial, quality) = Self.immediateCachedImage(for: next, cache: appState.imageCache)
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) {
-                displayImage = initial
-                loadedQuality = quality
-                isOpenAnimationSettled = true
-            }
+            showImmediately(next)
+            isOpenAnimationSettled = true
         }
     }
 
     private func applyCursorZoom(factor: CGFloat, at point: CGPoint?) {
-        guard let asset = appState.currentViewerAsset, !asset.isVideo else { return }
+        guard appState.currentViewerAsset?.isVideo == false else { return }
         let proposed = max(0.55, min(zoomScale * factor, 8.0))
         let anchor = point ?? cursorLocation ?? CGPoint(x: latestFittedRect.midX, y: latestFittedRect.midY)
         let center = CGPoint(x: latestFittedRect.midX, y: latestFittedRect.midY)
@@ -748,88 +761,122 @@ struct HeroMediaViewerOverlay: View {
         zoomScale = proposed
         panOffset = newPan
         dragStartPan = newPan
+    }
 
-        if proposed > 1.4 && loadedQuality < 3 {
-            Task { await loadOriginal(for: asset) }
+    /// Shows another picture at once, in place of the one there is.
+    private func show(_ image: NSImage?, quality: Int) {
+        if loadedQuality == 3, displayImage !== image { images.retire(displayImage) }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            displayImage = image
+            loadedQuality = quality
+        }
+    }
+
+    /// Shows the best picture there is right now, for a photo that was just moved to or has changed.
+    private func showImmediately(_ asset: AssetRecord) {
+        stopSharpening()
+        shownAssetId = asset.id
+        let (image, quality) = images.immediate(for: asset)
+        show(image, quality: quality)
+    }
+
+    private func isCurrent(_ asset: AssetRecord) -> Bool {
+        let current = appState.currentViewerAsset
+        return !Task.isCancelled && current?.id == asset.id && current?.thumbhash == asset.thumbhash
+    }
+
+    /// Swapping the picture during the opening animation would disturb it.
+    private func waitUntilOpened() async {
+        for _ in 0..<16 where !isOpenAnimationSettled && !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(25))
         }
     }
 
     private func loadProgressive(for asset: AssetRecord) async {
-        let (initial, initialQuality) = Self.immediateCachedImage(for: asset, cache: appState.imageCache)
-        if displayImage == nil || appState.currentViewerAsset?.id == asset.id && loadedQuality < initialQuality {
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) {
-                displayImage = initial
-                loadedQuality = initialQuality
-            }
-        }
+        shownAssetId = asset.id
+        let (image, quality) = images.immediate(for: asset)
+        if displayImage == nil || isCurrent(asset) && loadedQuality < quality { show(image, quality: quality) }
 
-        // If preview is already cached, nothing else to load.
-        if initialQuality >= 2 {
-            return
-        }
+        async let thumbnail: Void = loadThumbnailIfNone(for: asset)
+        await loadPreview(for: asset)
+        await thumbnail
+    }
 
-        // Start fetching preview immediately in background while the open spring runs.
-        async let fetchedPreview: NSImage? = try? appState.imageCache.loadImage(
-            assetId: asset.id,
-            variant: .preview,
-            thumbhash: asset.thumbhash,
-            maxPixelSize: 1800
-        )
+    private func loadThumbnailIfNone(for asset: AssetRecord) async {
+        guard loadedQuality == 0, let thumbnail = await images.loadThumbnail(for: asset) else { return }
+        await waitUntilOpened()
+        if isCurrent(asset), loadedQuality == 0 { show(thumbnail, quality: 1) }
+    }
 
-        let preview = await fetchedPreview
-        guard !Task.isCancelled, appState.currentViewerAsset?.id == asset.id else { return }
+    private func loadPreview(for asset: AssetRecord) async {
+        guard let preview = await images.loadPreview(for: asset, pixels: fitPixels) else { return }
+        await waitUntilOpened()
+        guard isCurrent(asset), loadedQuality < 3, displayImage !== preview, appState.heroPhase != .dismissing else { return }
+        show(preview, quality: 2)
+    }
 
-        // Wait until the open spring animation has settled so swapping thumbnail -> preview
-        // never perturbs the active expand animation on first-time opens.
-        var waitedMs = 0
-        while !isOpenAnimationSettled && waitedMs < 400 && !Task.isCancelled {
-            try? await Task.sleep(for: .milliseconds(25))
-            waitedMs += 25
-        }
+    // MARK: - Sharpness
 
-        guard !Task.isCancelled, appState.currentViewerAsset?.id == asset.id, appState.heroPhase != .dismissing else { return }
+    private func pixels(atZoom zoom: CGFloat) -> Int {
+        ViewerPixels.needed(for: displayImage?.size, filling: latestFittedRect.size, zoom: zoom, scale: displayScale)
+    }
 
-        if let preview {
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) {
-                displayImage = preview
-                loadedQuality = 2
-            }
-        } else if loadedQuality < 1,
-                  let thumb = try? await appState.imageCache.loadImage(
-                      assetId: asset.id,
-                      variant: .thumbnail,
-                      thumbhash: asset.thumbhash,
-                      maxPixelSize: 640
-                  ),
-                  !Task.isCancelled,
-                  appState.currentViewerAsset?.id == asset.id {
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) {
-                displayImage = thumb
-                loadedQuality = 1
-            }
+    private var fitPixels: Int { ViewerPixels.atFitSize(pixels(atZoom: 1)) }
+
+    private func stopSharpening() {
+        sharpening?.cancel()
+        sharpening = nil
+        sharpeningTo = 0
+        originalPixels = 0
+    }
+
+    /// Loads the original once the photo is zoomed in past what is shown, and lets go of it after zooming out.
+    private func updateSharpness(for asset: AssetRecord) {
+        guard !asset.isVideo, appState.photoEditor == nil, let displayImage else { return }
+        if zoomScale > 1.05 {
+            if sharpeningTo == fitPixels { stopSharpening(keepingOriginal: true) }
+            let shown = ViewerPixels.longestSide(of: displayImage), needed = pixels(atZoom: zoomScale)
+            let size = ViewerPixels.original(zoomedTo: needed)
+            let isWhole = originalPixels > 0 && shown < originalPixels
+            guard needed > shown, !isWhole, size > max(originalPixels, sharpeningTo) else { return }
+            sharpen(asset, to: size)
+        } else if originalPixels > fitPixels || sharpeningTo > fitPixels {
+            sharpening?.cancel()
+            guard originalPixels > fitPixels else { return stopSharpening() }
+            // The original at the size of the window looks the same there
+            sharpen(asset, to: fitPixels, after: .seconds(1))
         }
     }
 
-    private func loadOriginal(for asset: AssetRecord) async {
-        guard loadedQuality < 3 else { return }
-        if let full = await originalImage(for: asset, maxPixelSize: 4096),
-           appState.currentViewerAsset?.id == asset.id {
-            displayImage = full
-            loadedQuality = 3
+    private func stopSharpening(keepingOriginal: Bool) {
+        let pixels = originalPixels
+        stopSharpening()
+        if keepingOriginal { originalPixels = pixels }
+    }
+
+    private func sharpen(_ asset: AssetRecord, to pixels: Int, after delay: Duration = .zero) {
+        sharpening?.cancel()
+        sharpeningTo = pixels
+        sharpening = Task {
+            if delay > .zero { try? await Task.sleep(for: delay) }
+            guard !Task.isCancelled else { return }
+            let image = await images.loadOriginal(for: asset, pixels: pixels, api: appState.apiClient)
+            guard isCurrent(asset) else { return }
+            sharpeningTo = 0
+            guard let image, appState.heroPhase != .dismissing else { return }
+            let isSmaller = pixels < originalPixels
+            originalPixels = pixels
+            show(image, quality: 3)
+            // Nobody may touch the Mac for a while, and the large version would stay
+            if isSmaller { AppState.finishLastEvent() }
         }
     }
 
+    /// For reading text. Not kept, as it is far larger than what is shown.
     private func originalImage(for asset: AssetRecord, maxPixelSize: Int) async -> NSImage? {
-        guard let data = try? await appState.apiClient.fetchOriginalData(assetId: asset.id, edited: true) else { return nil }
-        return await Task.detached(priority: .userInitiated) {
-            ImageDecoder.decodeDownsampledImage(data: data, maxPixelSize: maxPixelSize)
-        }.value
+        await images.loadOriginal(for: asset, pixels: maxPixelSize, api: appState.apiClient, forScreen: false)
     }
 
     private func viewerPoint(from event: NSEvent) -> CGPoint? {
@@ -855,6 +902,12 @@ struct HeroMediaViewerOverlay: View {
                 }
                 return event
             }
+            // A question in front of the viewer handles its own keys
+            if event.window?.isSheet == true { return event }
+            // So do other windows and popovers, or Delete in a list in Settings would trash the open photo.
+            // While editing, the color panel leaves its keys to the editor.
+            if let window = appState.gridBridge.hostView?.window, event.window !== window,
+               appState.photoEditor == nil || !(event.window is NSPanel) { return event }
 
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
@@ -862,8 +915,10 @@ struct HeroMediaViewerOverlay: View {
             if let editor = appState.photoEditor {
                 // A dialog asking about unsaved changes handles its own keys
                 if editor.isConfirmingDiscard { return event }
+                // Typing on the photo, or changing something drawn on it
+                let isInCanvas = editor.isMarkingUp && editor.markupCanvas?.hasFocus == true
                 if event.keyCode == 53 {
-                    appState.cancelPhotoEdit()
+                    if isInCanvas { event.window?.makeFirstResponder(nil) } else { appState.cancelPhotoEdit() }
                     return nil
                 }
                 if flags.contains(.command), chars == "z" {
@@ -874,14 +929,19 @@ struct HeroMediaViewerOverlay: View {
                     if !editor.isSaving, !event.isARepeat { video.togglePlaying() }
                     return nil
                 }
+                if editor.isRepairing, !flags.contains(.command), chars == "[" || chars == "]" {
+                    editor.changeBrush(by: chars == "[" ? -4 : 4)
+                    return nil
+                }
                 if flags.contains(.command), ["=", "+", "-", "0"].contains(chars) {
-                    withAnimation(.spring(duration: 0.22, bounce: 0.0)) {
+                    // The canvas doesn't follow along with animations
+                    withAnimation(editor.isMarkingUp ? nil : .spring(duration: 0.22, bounce: 0.0)) {
                         if chars == "0" { editor.resetZoom() } else { editor.zoom(by: chars == "-" ? 1 / 1.35 : 1.35) }
                     }
                     return nil
                 }
                 // Nothing else may move to, close or delete a photo while it is being edited
-                return flags.contains(.command) ? event : nil
+                return flags.contains(.command) || isInCanvas ? event : nil
             }
 
             switch event.keyCode {
@@ -1009,14 +1069,12 @@ struct HeroMediaViewerOverlay: View {
             guard appState.heroPhase == .open else {
                 return event
             }
-            if let contentView = event.window?.contentView {
-                let loc = event.locationInWindow
-                // Do not intercept sidebar or Info inspector scrolling
-                if let host = appState.gridBridge.hostView {
-                    let hostPt = host.convert(loc, from: nil)
-                    if !host.bounds.contains(hostPt) { return event }
-                }
-                if appState.isSidePanelOpen && loc.x > contentView.bounds.width - 320 { return event }
+            if event.window != nil {
+                // The sidebars on both sides scroll by themselves
+                if let area = appState.gridBridge.overlayContainerView,
+                   !area.bounds.contains(area.convert(event.locationInWindow, from: nil)) { return event }
+                if let panel = appState.gridBridge.sidePanelView, panel.window != nil,
+                   panel.bounds.contains(panel.convert(event.locationInWindow, from: nil)) { return event }
                 if let editor = appState.photoEditor {
                     let scale: CGFloat = event.hasPreciseScrollingDeltas ? 1 : 10
                     if event.modifierFlags.contains(.option) {

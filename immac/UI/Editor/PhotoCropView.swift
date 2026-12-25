@@ -13,15 +13,18 @@ struct PhotoCropView: View {
     /// Space around the photo, so the handles at its edges are easy to reach.
     static let margin: CGFloat = 44
 
-    /// The part of the viewer the photo is centered in. Videos leave room for the timeline below.
-    static func photoArea(in size: CGSize, isVideo: Bool) -> CGSize {
-        CGSize(width: size.width, height: isVideo ? max(100, size.height - VideoTrimBar.height - 8) : size.height)
+    /// Height of what can be below the photo: the timeline of a video, or the drawing tools.
+    static let barHeight: CGFloat = 56
+
+    /// The part of the viewer the photo is centered in.
+    static func photoArea(in size: CGSize, hasBar: Bool) -> CGSize {
+        CGSize(width: size.width, height: hasBar ? max(100, size.height - barHeight - 8) : size.height)
     }
 
     var body: some View {
         GeometryReader { geo in
-            let edit = session.isComparing ? PhotoEdit() : session.edit
-            let area = Self.photoArea(in: geo.size, isVideo: session.video != nil)
+            let edit = shownEdit
+            let area = Self.photoArea(in: geo.size, hasBar: session.hasBottomBar)
             let frame = photoFrame(for: edit, in: area)
             let crop = edit.visibleCrop(of: session.sourceSize)
             let cropRect = CGRect(
@@ -30,13 +33,29 @@ struct PhotoCropView: View {
             )
 
             ZStack {
-                photo(edit, frame: frame)
-                if let video = session.video {
-                    VideoEditStage(player: video.player, edit: edit, frame: frame)
+                if edit.background?.fill == .transparent {
+                    Checkerboard()
+                        .frame(width: cropRect.width, height: cropRect.height)
+                        .position(x: cropRect.midX, y: cropRect.midY)
+                }
+                ZStack {
+                    photo(edit, frame: frame)
+                    if let video = session.video {
+                        VideoEditStage(player: video.player, edit: edit, frame: frame)
+                    }
+                    if !session.isComparing {
+                        // Stays off the clear parts of a photo without its background
+                        vignette(edit.color[.vignette], in: cropRect)
+                            .blendMode(edit.background == nil ? .normal : .sourceAtop)
+                    }
+                }
+                .modifier(Grouped(isOn: edit.background != nil))
+                if !session.isCanvasReady, let marks = session.drawnMarks, marks.markup == edit.markup {
+                    tilted(Image(decorative: marks.image, scale: 1).resizable(), edit, frame: frame)
+                        .allowsHitTesting(false)
                 }
                 if !session.isComparing {
-                    vignette(edit.color[.vignette], in: cropRect)
-                    cropFrame(cropRect, in: geo.size)
+                    cropFrame(cropRect)
                 }
             }
             .contentShape(Rectangle())
@@ -47,13 +66,16 @@ struct PhotoCropView: View {
                 }
             }
             .pointerStyle(pointerStyle(drag?.handle ?? hovered))
-            .gesture(cropDrag(cropRect: cropRect, crop: crop, frame: frame))
+            .gesture(cropDrag(cropRect: cropRect, crop: crop, frame: frame), including: session.isMarkingUp || session.isRepairing ? .subviews : .all)
             .simultaneousGesture(
                 SpatialTapGesture(count: 2).onEnded { tap in
                     withAnimation(.spring(duration: 0.28, bounce: 0)) {
                         if session.zoom > 1 { session.resetZoom() } else { session.zoom(by: 2.5, at: tap.location) }
                     }
-                }
+                }.exclusively(before: SpatialTapGesture().onEnded { tap in
+                    session.pickSubject(at: CGPoint(x: (tap.location.x - frame.minX) / frame.width, y: (tap.location.y - frame.minY) / frame.height))
+                }),
+                including: session.isMarkingUp || session.isRepairing ? .subviews : .all
             )
             .onChange(of: area, initial: true) { _, size in
                 session.stageSize = size
@@ -65,11 +87,47 @@ struct PhotoCropView: View {
                         .padding(.horizontal, 24)
                         .padding(.bottom, 18)
                         .disabled(session.isSaving)
+                } else if session.isMarkingUp, let canvas = session.markupCanvas {
+                    PhotoMarkupBar(session: session, canvas: canvas)
+                        .padding(.bottom, 18)
+                        .disabled(session.isSaving)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if session.isRepairing, !session.isComparing {
+                    PhotoRepairBrush(session: session, frame: frame)
+                        .frame(width: area.width, height: area.height)
+                }
+            }
+            // Above all else, as macOS gives no clicks to the canvas where anything is drawn over it, not even
+            // something that lets clicks through, like the dimmed area around the crop.
+            .overlay(alignment: .topLeading) {
+                if session.isMarkingUp, let canvas = session.markupCanvas {
+                    PhotoMarkupCanvasView(canvas: canvas, session: session, stage: area)
+                        .frame(width: area.width, height: area.height)
+                        .opacity(session.isComparing || !session.isCanvasReady ? 0 : 1)
+                        // It can't follow the photo while that moves to its place
+                        .transaction { $0.animation = nil }
                 }
             }
         }
         .clipped()
         .onDisappear { session.video?.pause() }
+    }
+
+    /// The edit as it is drawn. The drawing canvas is flat, so perspective waits until it is closed.
+    private var shownEdit: PhotoEdit {
+        guard !session.isComparing else { return PhotoEdit() }
+        var edit = session.edit
+        guard session.isMarkingUp else { return edit }
+        edit.vertical = 0
+        edit.horizontal = 0
+        if !PhotoMarkup.canMove {
+            edit.straighten = 0
+            edit.crop = PhotoEdit.wholePhoto
+        }
+        return edit
     }
 
     /// Where the turned photo is drawn, zoom included.
@@ -87,11 +145,19 @@ struct PhotoCropView: View {
     private func photo(_ edit: PhotoEdit, frame: CGRect) -> some View {
         let isSideways = !edit.quarterTurns.isMultiple(of: 2)
         let colored = session.isComparing ? nil : session.colored
-        return (colored.map { Image(decorative: $0, scale: 1) } ?? Image(nsImage: image))
-            .resizable()
-            .frame(width: isSideways ? frame.height : frame.width, height: isSideways ? frame.width : frame.height)
-            .rotationEffect(.degrees(Double(edit.quarterTurns) * 90))
-            .scaleEffect(x: edit.isFlipped ? -1 : 1)
+        return tilted(
+            (colored.map { Image(decorative: $0, scale: 1) } ?? Image(nsImage: image))
+                .resizable()
+                .frame(width: isSideways ? frame.height : frame.width, height: isSideways ? frame.width : frame.height)
+                .rotationEffect(.degrees(Double(edit.quarterTurns) * 90))
+                .scaleEffect(x: edit.isFlipped ? -1 : 1),
+            edit, frame: frame
+        )
+    }
+
+    /// Perspective and straightening, for something that is already turned and flipped.
+    private func tilted(_ content: some View, _ edit: PhotoEdit, frame: CGRect) -> some View {
+        content
             .frame(width: frame.width, height: frame.height)
             .projectionEffect(projection(edit, in: frame.size))
             .rotationEffect(.degrees(edit.straighten))
@@ -128,13 +194,10 @@ struct PhotoCropView: View {
         }
     }
 
-    private func cropFrame(_ rect: CGRect, in size: CGSize) -> some View {
+    private func cropFrame(_ rect: CGRect) -> some View {
         ZStack {
-            Path { path in
-                path.addRect(CGRect(origin: .zero, size: size))
-                path.addRect(rect)
-            }
-            .fill(Color(nsColor: .windowBackgroundColor).opacity(drag == nil ? 0.78 : 0.55), style: FillStyle(eoFill: true))
+            Surroundings(rect: rect)
+                .fill(Color(nsColor: .windowBackgroundColor).opacity(drag == nil ? 0.78 : 0.55), style: FillStyle(eoFill: true))
 
             // The shadow is for the lines only; on the dimmed area it would show through as grey.
             Group {
@@ -151,9 +214,11 @@ struct PhotoCropView: View {
                     .stroke(.white.opacity(0.6), lineWidth: 0.5)
                 }
 
-                Path(rect).stroke(.white, lineWidth: 1)
-                corners(of: rect)
-                    .stroke(.white, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+                if !session.isMarkingUp, !session.isRepairing {
+                    Path(rect).stroke(.white, lineWidth: 1)
+                    corners(of: rect)
+                        .stroke(.white, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+                }
             }
             .shadow(color: .black.opacity(0.35), radius: 1)
         }
@@ -176,7 +241,7 @@ struct PhotoCropView: View {
     // MARK: Dragging
 
     private func handle(at point: CGPoint, crop: CGRect) -> PhotoEdit.Handle? {
-        guard !session.isComparing, !session.isSaving else { return nil }
+        guard !session.isComparing, !session.isSaving, !session.isMarkingUp, !session.isRepairing else { return nil }
         let reach: CGFloat = 14
         guard crop.insetBy(dx: -reach, dy: -reach).contains(point) else { return nil }
         // Keep the middle of a very small crop free for moving it.
@@ -233,5 +298,49 @@ struct PhotoCropView: View {
                 drag = nil
                 panStart = nil
             }
+    }
+}
+
+/// Everything outside of the crop. Moves along when the photo makes room for the tools below it.
+private struct Surroundings: Shape {
+    var rect: CGRect
+    var animatableData: CGRect.AnimatableData {
+        get { rect.animatableData }
+        set { rect.animatableData = newValue }
+    }
+
+    func path(in bounds: CGRect) -> Path {
+        Path { path in
+            path.addRect(bounds)
+            path.addRect(rect)
+        }
+    }
+}
+
+/// Draws its content as one picture first, so blending doesn't reach what lies behind it.
+private struct Grouped: ViewModifier {
+    let isOn: Bool
+
+    func body(content: Content) -> some View {
+        if isOn { content.compositingGroup() } else { content }
+    }
+}
+
+/// Stands for the clear parts of a photo.
+private struct Checkerboard: View {
+    var body: some View {
+        Canvas { context, size in
+            let side: CGFloat = 10
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
+            var dark = Path()
+            for row in 0...Int(size.height / side) {
+                for column in stride(from: row % 2, through: Int(size.width / side), by: 2) {
+                    dark.addRect(CGRect(x: CGFloat(column) * side, y: CGFloat(row) * side, width: side, height: side))
+                }
+            }
+            context.clip(to: Path(CGRect(origin: .zero, size: size)))
+            context.fill(dark, with: .color(Color(white: 0.85)))
+        }
+        .allowsHitTesting(false)
     }
 }

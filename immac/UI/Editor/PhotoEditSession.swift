@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Observation
+import CoreImage
 import SwiftUI
 
 /// One photo or video being edited, from opening the sidebar until the edit is saved or dropped.
@@ -41,12 +42,48 @@ final class PhotoEditSession {
     private(set) var isCropVisible = false
     @ObservationIgnored private var hasMovedAside = false
 
-    /// The photo with its color changes, or nil when there are none.
+    /// Whether the photo is being drawn on, instead of cropped.
+    private(set) var isMarkingUp = false
+    private(set) var markupCanvas: PhotoMarkupCanvas?
+    /// Whether the canvas has started and lies exactly over the photo. Until then the marks are drawn without it.
+    private(set) var isCanvasReady = false
+    /// Tools or a timeline below the photo.
+    var hasBottomBar: Bool { asset.isVideo || isMarkingUp }
+    /// The marks while they aren't being changed, and what they were drawn from.
+    private(set) var drawnMarks: (markup: PhotoMarkup, image: CGImage)?
+    @ObservationIgnored private var isDrawingMarks = false
+    @ObservationIgnored private(set) var canContinueMarkupStep = false
+
+    private(set) var subjects: PhotoSubjects?
+    private(set) var isFindingSubjects = false
+    /// What went wrong when the background was to be removed.
+    private(set) var backgroundProblem: String?
+    var isBackgroundOpen = false
+    @ObservationIgnored private var lastBackgroundColor = Date.distantPast
+
+    /// The photo with its color changes and without its background, or nil when it is as it was taken.
     private(set) var colored: CGImage?
     private(set) var filterPreviews: [PhotoColor.Filter?: CGImage] = [:]
     @ObservationIgnored private var colorPreview: PhotoColorPreview?
     @ObservationIgnored private var isColoring = false
+    @ObservationIgnored private var coloring: Task<Void, Never>?
     @ObservationIgnored private var isDragging = false
+
+    // Repair
+    /// Whether blemishes are being painted over, instead of cropping.
+    private(set) var isRepairing = false
+    /// The brush's width in points on the screen, so zooming in makes it finer.
+    var brushSize: Double = 24
+    static let brushSizes: ClosedRange<Double> = 6...60
+    /// Where on the original the texture is taken from, when that was chosen by hand.
+    var repairSource: CGPoint?
+    /// Strokes still being worked on, as fractions of the original.
+    private(set) var pendingStrokes: [(points: [CGPoint], radius: CGFloat)] = []
+    private(set) var repairProblem: String?
+    @ObservationIgnored private var repairing: Task<Void, Never>?
+    @ObservationIgnored private var repairer: PhotoRepairer?
+    /// The repairs that `colorPreview` starts from, and the photo with them.
+    @ObservationIgnored private var repaired: (repairs: [PhotoRepair], image: CGImage?) = ([], nil)
 
     private(set) var edit = PhotoEdit()
     /// The edit Immich already had for this photo when editing began.
@@ -191,6 +228,173 @@ final class PhotoEditSession {
         pan = .zero
     }
 
+    /// Takes over how the drawing canvas was zoomed or scrolled.
+    func follow(zoom: CGFloat, pan: CGSize) {
+        self.zoom = min(max(zoom, 1), 8)
+        self.pan = self.zoom <= 1 ? .zero : pan
+    }
+
+    // MARK: Markup
+
+    /// Before macOS 27, marks can't be turned or mirrored with the photo.
+    var canTurn: Bool { edit.markup == nil || PhotoMarkup.canMove }
+
+    func setMarkingUp(_ isOn: Bool) {
+        guard isReady, video == nil, isOn != isMarkingUp else { return }
+        if isOn {
+            isRepairing = false
+            if markupCanvas == nil { markupCanvas = PhotoMarkupCanvas(session: self) }
+            withAnimation(Self.barAnimation) { isMarkingUp = true }
+        } else {
+            Task {
+                await markupCanvas?.finish()
+                // The marks are there before the canvas goes
+                await drawMarks()
+                isCanvasReady = false
+                try? await Task.sleep(for: .milliseconds(30))
+                withAnimation(Self.barAnimation) { isMarkingUp = false }
+                refreshMarks()
+            }
+        }
+    }
+
+    private static let barAnimation = Animation.spring(duration: 0.28, bounce: 0)
+
+    func canvasArrived() {
+        if isMarkingUp { isCanvasReady = true }
+    }
+
+    /// Call before saving, so a text that is still being typed is saved too.
+    func finishMarkup() async {
+        if isMarkingUp { await markupCanvas?.finish() }
+    }
+
+    func markupChanged(to markup: PhotoMarkup?, isNewStep: Bool) {
+        if isNewStep {
+            undoSteps.append(edit)
+            redoSteps.removeAll()
+        }
+        edit.markup = markup
+        canContinueMarkupStep = true
+    }
+
+    func removeMarkup() {
+        perform { $0.markup = nil }
+    }
+
+    private func drawMarks() async {
+        guard let markup = edit.markup else { return drawnMarks = nil }
+        guard drawnMarks?.markup != markup else { return }
+        let scale = min(1, 3000 / max(frame.width, frame.height, 1))
+        let size = CGSize(width: frame.width * scale, height: frame.height * scale)
+        drawnMarks = await markup.image(size: size).map { (markup, $0) }
+    }
+
+    /// Redraws the marks when they changed. The canvas shows them itself while it is there.
+    private func refreshMarks() {
+        guard !isMarkingUp, !isDrawingMarks, drawnMarks?.markup != edit.markup else { return }
+        isDrawingMarks = true
+        Task {
+            var drawn: PhotoMarkup?
+            repeat {
+                drawn = edit.markup
+                await drawMarks()
+            } while drawn != edit.markup
+            isDrawingMarks = false
+        }
+    }
+
+    // MARK: Repair
+
+    func setRepairing(_ isOn: Bool) {
+        guard isReady, video == nil, isOn != isRepairing else { return }
+        if isOn { setMarkingUp(false) }
+        isRepairing = isOn
+        repairSource = nil
+        repairProblem = nil
+    }
+
+    func changeBrush(by step: Double) {
+        brushSize = min(max(brushSize + step, Self.brushSizes.lowerBound), Self.brushSizes.upperBound)
+    }
+
+    /// Hides what was painted over. `points` are fractions of the original, `radius` one of its longer side.
+    /// Strokes made while one is still being worked on wait for their turn, as they can lie on top of each other.
+    func repair(_ points: [CGPoint], radius: CGFloat) {
+        guard isRepairing, !isSaving, !points.isEmpty,
+              let photo = image?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        repairProblem = nil
+        pendingStrokes.append((points, radius))
+        let repairer = repairer ?? PhotoRepairer(CIImage(cgImage: photo))
+        self.repairer = repairer
+        let last = repairing, source = repairSource
+        repairing = Task {
+            await last?.value
+            do {
+                let repair = try await repairer.repair(stroke: points, radius: radius, source: source, after: edit.repairs)
+                undoSteps.append(edit)
+                redoSteps.removeAll()
+                canContinueMarkupStep = false
+                edit.repairs.append(repair)
+                await refreshColors()?.value
+            } catch {
+                repairProblem = "This spot couldn't be repaired: \(error.localizedDescription)"
+            }
+            pendingStrokes.removeFirst()
+        }
+    }
+
+    /// Call before saving, so the last stroke is saved too.
+    func finishRepairs() async { await repairing?.value }
+
+    // MARK: Background
+
+    func removeBackground() async {
+        guard isReady, !isSaving, !isFindingSubjects, let photo = image?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        backgroundProblem = nil
+        if subjects == nil {
+            isFindingSubjects = true
+            defer { isFindingSubjects = false }
+            do {
+                subjects = try await Task.detached(priority: .userInitiated) { try PhotoSubjects(in: photo) }.value
+                if subjects == nil { backgroundProblem = "No subject was found in this photo." }
+            } catch {
+                backgroundProblem = "The background couldn't be removed: \(error.localizedDescription)"
+            }
+        }
+        guard let subjects else { return }
+        perform { $0.background = PhotoBackground(subjects: subjects.all) }
+    }
+
+    func restoreBackground() {
+        perform { $0.background = nil }
+    }
+
+    func fillBackground(with fill: PhotoBackground.Fill) {
+        // The color panel sends every color the pointer passes
+        if case .color = fill, Date().timeIntervalSince(lastBackgroundColor) < 1, case .color = edit.background?.fill {
+            update { $0.background?.fill = fill }
+        } else {
+            perform { $0.background?.fill = fill }
+        }
+        lastBackgroundColor = Date()
+    }
+
+    /// Whether clicking the photo includes subjects or leaves them out.
+    var canPickSubjects: Bool {
+        isBackgroundOpen && !isMarkingUp && !isRepairing && !isSaving && edit.background != nil && (subjects?.all.count ?? 0) > 1
+    }
+
+    /// `point` is a fraction of the turned photo's frame.
+    func pickSubject(at point: CGPoint) {
+        guard canPickSubjects, var background = edit.background,
+              let subject = subjects?.subject(at: edit.sourcePoint(at: point, of: sourceSize)) else { return }
+        if background.subjects.contains(subject) { background.subjects.remove(subject) } else { background.subjects.insert(subject) }
+        // Without any, nothing would be left of the photo
+        guard !background.subjects.isEmpty else { return }
+        perform { $0.background = background }
+    }
+
     // MARK: Color preview
 
     private func prepareColors(_ bitmap: CGImage) async {
@@ -203,21 +407,45 @@ final class PhotoEditSession {
         }.value
     }
 
-    /// Redraws the colors when they changed. Steps that come in while one is being drawn are skipped.
-    private func refreshColors() {
-        guard !isColoring, let colorPreview else { return }
+    /// Everything that changes the pixels of the photo itself.
+    private struct Look: Equatable {
+        let color: PhotoColor
+        let background: PhotoBackground?
+        let repairs: [PhotoRepair]
+        var isNeutral: Bool { color.isNeutral && background == nil }
+    }
+
+    private var look: Look { Look(color: edit.color.beforeCrop, background: edit.background, repairs: edit.repairs) }
+
+    /// Redraws the colors and background when they changed. Steps that come in while one is being drawn are skipped.
+    @discardableResult
+    private func refreshColors() -> Task<Void, Never>? {
+        guard !isColoring, colorPreview != nil else { return coloring }
         isColoring = true
-        Task {
-            var shown: (color: PhotoColor, isDraft: Bool)?
-            while shown?.color != edit.color.beforeCrop || (shown?.isDraft == true && !isDragging) {
-                let color = edit.color.beforeCrop, isDraft = isDragging
-                colored = color.isNeutral ? nil : await Task.detached(priority: .userInitiated) {
-                    colorPreview.render(color, isDraft: isDraft)
+        let task = Task {
+            var shown: (look: Look, isDraft: Bool)?
+            while shown?.look != look || (shown?.isDraft == true && !isDragging) {
+                let look = look, isDraft = isDragging, subjects = subjects
+                if look.repairs != repaired.repairs { await refreshRepairs(look.repairs) }
+                guard let colorPreview else { break }
+                colored = look.isNeutral ? repaired.image : await Task.detached(priority: .userInitiated) {
+                    colorPreview.render(look.color, background: look.background, subjects: subjects, isDraft: isDraft)
                 }.value
-                shown = (color, isDraft)
+                shown = (look, isDraft)
             }
             isColoring = false
         }
+        coloring = task
+        return task
+    }
+
+    /// Colors are drawn over the repaired photo.
+    private func refreshRepairs(_ repairs: [PhotoRepair]) async {
+        guard let photo = image?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        let picture = repairs.isEmpty ? nil : try? await repairer?.picture(with: repairs)
+        if !repairs.isEmpty, picture == nil { repairProblem = "The repaired photo couldn't be shown." }
+        repaired = (repairs, picture)
+        colorPreview = PhotoColorPreview(picture ?? photo)
     }
 
     func adjustAutomatically() async {
@@ -250,6 +478,7 @@ final class PhotoEditSession {
     /// Call once before a change, or before the first step of a drag.
     func beginChange() {
         isDragging = true
+        canContinueMarkupStep = false
         undoSteps.append(edit)
         redoSteps.removeAll()
     }
@@ -259,12 +488,13 @@ final class PhotoEditSession {
         isDragging = false
         if undoSteps.last == edit { undoSteps.removeLast() }
         refreshColors()
+        refreshMarks()
     }
 
     func update(_ change: (inout PhotoEdit) -> Void) {
-        let color = edit.color
+        let old = look
         change(&edit)
-        if edit.color != color { refreshColors() }
+        if look != old { refreshColors() }
         video?.apply(edit.clip)
     }
 
@@ -332,7 +562,9 @@ final class PhotoEditSession {
         if edit.quarterTurns.isMultiple(of: 2) != step.quarterTurns.isMultiple(of: 2) { isTall.toggle() }
         if edit.crop != step.crop, edit.quarterTurns == step.quarterTurns { shape = .free }
         edit = step
+        canContinueMarkupStep = false
         refreshColors()
+        refreshMarks()
         video?.apply(edit.clip)
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Synchronization
 import SwiftUI
 
@@ -7,7 +8,7 @@ import SwiftUI
 @MainActor
 enum AssetRemovalSelfTest {
     /// Independent of each other, so they can run at the same time in separate processes.
-    enum Part: String, CaseIterable { case removal, sync, stacks }
+    enum Part: String, CaseIterable { case removal, sync, stacks, library, window, requests, updates, albums }
 
     static func run(_ part: Part, check: (Bool, String) -> Void) async {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("immac-selftest-\(UUID().uuidString)", isDirectory: true)
@@ -32,6 +33,11 @@ enum AssetRemovalSelfTest {
         try? database.upsertAssets(ids.dropLast().map { StandInServer.record($0) })
         app.reloadFromDatabase()
         if part == .stacks { return await checkStacks(app, check) }
+        if part == .library { return await checkLibrary(app, check) }
+        if part == .window { return await checkWindow(app, ids, check) }
+        if part == .requests { return await checkRequests(app, ids, check) }
+        if part == .updates { return await checkUpdates(app, album, ids, in: folder, check) }
+        if part == .albums { return await checkAlbums(app, album, ids, check) }
 
         let albumPage = Page(AlbumDetailView(appState: app, album: album, backTitle: "Albums", onBack: {}, onChanged: {}))
         await wait { albumPage.shownCount == 100 }
@@ -141,6 +147,7 @@ enum AssetRemovalSelfTest {
         await wait { StandInServer.photo(ids[99]).isFavorite }
         check(StandInServer.photo(ids[99]).isFavorite, "F adds a photo that isn't in the library to Favorites instead of removing it")
         await wait { albumPage.showsHeart(on: ids[99]) != false }
+        try? await Task.sleep(for: .milliseconds(100)) // Pressing it again counts once the first answer is in
         albumPage.pressFavorite()
         await wait { !StandInServer.photo(ids[99]).isFavorite }
         check(!StandInServer.photo(ids[99]).isFavorite, "Pressing F again removes it")
@@ -172,6 +179,40 @@ enum AssetRemovalSelfTest {
         check(removed == [ids[11]], "Of a partly refused album removal, only the confirmed photo leaves")
         StandInServer.state.withLock { $0.refusedIds = []; $0.photos[ids[11]]?.isInAlbum = true }
 
+        // An album with its contents, one of which is someone else's
+        app.credentials = await app.apiClient.currentCredentials()
+        StandInServer.state.withLock { $0.photos[ids[20]]?.owner = "friend"; $0.isTrashOff = true }
+        let permanent = try? await app.albumContents(of: "album")
+        StandInServer.state.withLock { $0.isTrashOff = false; $0.deletions = []; $0.refuses = true }
+        let contents = try? await app.albumContents(of: "album")
+        let mine = contents?.ids ?? []
+        check(
+            permanent?.isPermanent == true && contents?.isPermanent == false && contents?.othersCount == 1 && mine.count > 90
+                && !mine.contains(ids[20]) && !mine.contains(ids[7]),
+            "Deleting an album with its contents takes only your own items (\(mine.count), \(contents?.othersCount ?? -1) of others)"
+        )
+        let refusedAlbum = await app.deleteAlbum(id: "album", movingToTrash: mine)
+        check(
+            !refusedAlbum && StandInServer.state.withLock { $0.deletions } == ["/api/assets"] && !StandInServer.photo(ids[30]).isTrashed
+                && app.statusToast?.hasPrefix("The album was kept") == true,
+            "The album is kept when its items can't be moved to the trash (\(app.statusToast ?? "-"))"
+        )
+        StandInServer.state.withLock { $0.refuses = false; $0.deletions = [] }
+        let deletedAlbum = await app.deleteAlbum(id: "album", movingToTrash: mine)
+        check(
+            deletedAlbum && StandInServer.state.withLock { $0.deletions } == ["/api/assets", "/api/albums/album"]
+                && StandInServer.photo(ids[30]).isTrashed && !StandInServer.photo(ids[20]).isTrashed,
+            "The items go to the trash in one request, then the album is deleted, and other people's items stay"
+        )
+        await app.restoreFromTrash(ids: mine)
+        StandInServer.state.withLock { $0.deletions = []; $0.refusesAlbums = true; $0.photos[ids[20]]?.owner = "me" }
+        let onlyAlbum = await app.deleteAlbum(id: "album")
+        check(!onlyAlbum && StandInServer.state.withLock { $0.deletions } == ["/api/albums/album"] && !StandInServer.photo(ids[30]).isTrashed,
+              "Deleting only the album touches no items")
+        StandInServer.state.withLock { $0.refusesAlbums = false }
+        app.credentials = nil
+        await wait { albumPage.shownCount == 97 }
+
         // The other pages use the same rule on the lists they loaded
         func shown(_ number: Int, _ places: Set<AssetChange.Place> = [.library, .archive]) -> Bool {
             !app.current([AssetRecord(id: ids[number], localDateTime: "")], in: places).isEmpty
@@ -202,10 +243,10 @@ enum AssetRemovalSelfTest {
         await app.performDeltaSync()
         try? await Task.sleep(for: .milliseconds(1200))
         StandInServer.state.withLock { $0.isDown = true }
-        app.realtimeStatusChanged(.polling)
+        await app.checkServer()
         await wait { app.isServerLost }
         let wasLost = app.isServerLost
-        app.realtimeStatusChanged(.polling)
+        await app.checkServer()
         StandInServer.state.withLock { $0.isDown = false }
         let stayedLost = app.isServerLost
         await wait(seconds: 5) { !app.isServerLost }
@@ -277,7 +318,8 @@ enum AssetRemovalSelfTest {
         await app.performDeltaSync()
         let memories = Page(MemoriesSectionView(appState: app)), places = Page(PlacesMapView(appState: app)), tags = Page(TagsSectionView(appState: app))
         func requests(_ path: String) -> Int { StandInServer.count("GET", path) }
-        await wait { requests("/api/memories") == 1 && requests("/api/map/markers") == 1 }
+        await wait { requests("/api/memories") == 1 && requests("/api/map/markers") == 1 && !app.tags.isEmpty }
+        try? await Task.sleep(for: .milliseconds(100))
         tags.selectFirstRow()
         await wait { tags.shownCount == 1 }
         let tagWorked = tags.shownCount == 1
@@ -310,6 +352,76 @@ enum AssetRemovalSelfTest {
     }
 
     /// Closed stacks in the Library. Immich keeps a trashed cover as the stack's cover.
+    /// Closing the window while the app goes on in the background, and opening it again.
+    private static func checkWindow(_ app: AppState, _ ids: [String], _ check: (Bool, String) -> Void) async {
+        app.credentials = await app.apiClient.currentCredentials()
+        await app.performDeltaSync()
+        let library = Page(LibraryGrid(app: app))
+        await wait { library.shows(ids[3]) }
+        app.selectedAssetIds = [ids[1]]
+        app.openViewer(assets: app.activeDisplayedGridAssets, selectedAssetId: ids[3], sourceRect: nil)
+        app.showInspector = true
+        app.closeWindowContents()
+        check(app.timelineAssets.isEmpty && app.viewerAssets.isEmpty && !app.isWindowOpen, "Closing the window lets go of the photos and the viewer")
+        await wait { !library.shows(ids[0]) }
+        check(!library.shows(ids[0]), "and the page")
+
+        StandInServer.change("new-photo") { _ in }
+        let lists = StandInServer.count("GET", "/api/albums")
+        await app.syncNow()
+        check(app.timelineAssets.isEmpty && StandInServer.count("GET", "/api/albums") == lists, "Syncing goes on without the window, and loads no lists for it")
+
+        app.openWindowContents()
+        check(app.timelineAssets.contains { $0.id == "new-photo" }, "Opening it shows what was synced meanwhile")
+        check(app.currentViewerAsset?.id == ids[3] && app.heroPhase == .open && app.showInspector && app.selectedAssetIds.contains(ids[1]),
+              "with the same photo open, and the same selection")
+        let total = app.timelineAssets.count
+        try? await Task.sleep(for: .milliseconds(300))
+        check(StandInServer.count("GET", "/api/albums") == lists, "Opening it asks for no lists that the page doesn't show")
+        app.selectedSection = .albums
+        app.closeWindowContents()
+        await app.syncNow()
+        app.openWindowContents()
+        await wait { StandInServer.count("GET", "/api/albums") > lists }
+        check(StandInServer.count("GET", "/api/albums") == lists + 1, "and once for the one it does")
+        app.selectedSection = .library
+
+        for _ in 0..<6 {
+            app.closeWindowContents()
+            app.closeWindowContents()
+            app.openWindowContents()
+            app.openWindowContents()
+        }
+        try? await Task.sleep(for: .seconds(2.2))
+        check(app.isWindowOpen && app.timelineAssets.count == total && app.currentViewerAsset?.id == ids[3], "Closing and opening it quickly many times ends the same (\(app.timelineAssets.count))")
+
+        StandInServer.change(ids[3]) { $0.isTrashed = true }
+        app.closeWindowContents()
+        await app.syncNow()
+        app.openWindowContents()
+        check(!app.isViewerVisible && app.timelineAssets.count == total - 1, "A photo deleted meanwhile isn't opened again")
+
+        await wait { app.albums.first != nil }
+        app.pageMemory.album = app.albums.first
+        app.closeWindowContents()
+        app.openWindowContents()
+        let albums = Page(AlbumsSectionView(appState: app))
+        await wait { albums.shownCount > 0 }
+        check(albums.shownCount > 0, "The album that was open is open again (\(albums.shownCount))")
+
+        app.selectedSection = .lockedFolder
+        app.openViewer(assets: [StandInServer.record("photo-099")], selectedAssetId: "photo-099", sourceRect: nil)
+        app.closeWindowContents()
+        app.openWindowContents()
+        check(!app.isViewerVisible, "A photo from the Locked Folder isn't shown again without the PIN")
+
+        // What this app still asks for must not count in the next checks
+        app.closeWindowContents()
+        app.credentials = nil
+        withExtendedLifetime(albums) {}
+        try? await Task.sleep(for: .milliseconds(1500))
+    }
+
     private static func checkStacks(_ app: AppState, _ check: (Bool, String) -> Void) async {
         func stack(_ name: String, _ size: Int) -> [String] {
             let ids = (0..<size).map { "\(name)-\($0)" }
@@ -356,14 +468,15 @@ enum AssetRemovalSelfTest {
         check(shown("archived") == [archived[1]] && shown("locked") == [locked[1]], "Archiving or locking a cover also brings out the next photo")
     }
 
-    private struct LibraryGrid: View {
+    struct LibraryGrid: View {
         let app: AppState
+        var groupByMonth = false
         @State private var selection: Set<String> = []
 
         var body: some View {
             PhotoGridCollectionView(
-                assets: app.activeDisplayedGridAssets, groupByMonth: false, targetRowHeight: 60, targetColumns: 12,
-                stackCounts: app.stackCounts, expandedStackIds: [], imageCache: app.imageCache, apiClient: app.apiClient,
+                assets: app.activeDisplayedGridAssets, groupByMonth: groupByMonth, targetRowHeight: 60, targetColumns: 12,
+                stackCounts: app.stackCounts, expandedStackIds: app.expandedStackIds, imageCache: app.imageCache, apiClient: app.apiClient,
                 bridge: GridGeometryBridge(), selectedAssetIds: $selection, isTrashMode: false,
                 onOpenAsset: { _, _ in }, onToggleStack: { _ in }, onToggleFavorite: { _ in }, onDeleteOrTrash: { _ in },
                 onRestore: { _ in }, onCopyAssets: { _ in }, onShareAssets: { _, _ in }, onDownloadOriginal: { _ in },
@@ -372,13 +485,13 @@ enum AssetRemovalSelfTest {
         }
     }
 
-    private static func wait(seconds: Double = 3, until isDone: () -> Bool) async {
+    static func wait(seconds: Double = 3, until isDone: () -> Bool) async {
         let end = Date().addingTimeInterval(seconds)
         while !isDone(), Date() < end { try? await Task.sleep(for: .milliseconds(20)) }
     }
 
     /// A page in a window that is never put on screen.
-    @MainActor private struct Page {
+    @MainActor struct Page {
         private let window: NSWindow
 
         init(_ content: some View) {
@@ -414,13 +527,66 @@ enum AssetRemovalSelfTest {
             return ids
         }
 
+        /// What the grid shows, in order, or `nil` when its tiles, headers or selection don't match its own list.
+        func consistentIds(selected: Set<String>) -> [String]? {
+            guard let grid, let coordinator, let result = coordinator.layout?.layoutResult,
+                  grid.numberOfSections == result.sections.count,
+                  (0..<grid.numberOfSections).allSatisfy({ grid.numberOfItems(inSection: $0) == result.sections[$0].items.count }) else { return nil }
+            for path in grid.indexPathsForVisibleItems() {
+                guard let item = grid.item(at: path) as? PhotoGridItem, let asset = result.asset(at: path), item.assetId == asset.id,
+                      item.showsHeart == asset.isFavorite, let frame = result.frame(for: path), abs(item.view.frame.minY - frame.minY) < 1,
+                      abs(item.view.frame.minX - frame.minX) < 1, item.isSelected == selected.contains(asset.id) else { return nil }
+            }
+            guard Set(grid.selectionIndexPaths.compactMap { result.asset(at: $0)?.id }) == selected else { return nil }
+            return result.sections.flatMap { $0.items.map(\.id) }
+        }
+
+        /// Where a tile is in the visible part.
+        func position(of id: String) -> CGFloat? {
+            grid?.visibleItems().compactMap { $0 as? PhotoGridItem }.first { $0.assetId == id }.map { $0.view.frame.minY - scrollY }
+        }
+
+        /// The tiles in view, from the top.
+        var visibleIds: [String] {
+            (grid?.visibleItems() ?? []).compactMap { $0 as? PhotoGridItem }.filter { $0.view.frame.maxY > scrollY + 1 }
+                .sorted { ($0.view.frame.minY, $0.view.frame.minX) < ($1.view.frame.minY, $1.view.frame.minX) }.compactMap(\.assetId)
+        }
+
         func isDimmed(_ id: String) -> Bool {
             grid?.visibleItems().compactMap { $0 as? PhotoGridItem }.first { $0.assetId == id }?.isDimmed == true
+        }
+
+        func layout() { window.layoutIfNeeded() }
+
+        /// The players of the videos on this page.
+        var players: [AVPlayer] {
+            window.layoutIfNeeded()
+            func all(_ view: NSView) -> [AVPlayer] {
+                ((view as? PlayerContainerNSView)?.playerLayer.player).map { [$0] } ?? view.subviews.flatMap(all)
+            }
+            return window.contentView.map(all) ?? []
+        }
+
+        func isSelected(_ id: String) -> Bool {
+            grid?.visibleItems().compactMap { $0 as? PhotoGridItem }.first { $0.assetId == id }?.isSelected == true
+        }
+
+        /// Right-clicks a photo in view and picks something from its menu.
+        func choose(_ title: String, for id: String) -> Bool {
+            guard let grid, let view = grid.visibleItems().compactMap({ $0 as? PhotoGridItem }).first(where: { $0.assetId == id })?.view,
+                  let event = NSEvent.mouseEvent(
+                      with: .rightMouseDown, location: view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil), modifierFlags: [],
+                      timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+                  ), let menu = grid.menu(for: event), let item = menu.items.first(where: { $0.title == title }), let action = item.action
+            else { return false }
+            return NSApp.sendAction(action, to: item.target, from: item)
         }
 
         func pressFavorite() { coordinator?.triggerFavoriteSelected() }
 
         var scrollY: CGFloat { grid?.enclosingScrollView?.contentView.bounds.origin.y ?? -1 }
+
+        var contentHeight: CGFloat { grid?.frame.height ?? 0 }
 
         func scroll(to y: CGFloat) { grid?.enclosingScrollView?.contentView.scroll(to: NSPoint(x: 0, y: y)) }
 
@@ -449,6 +615,7 @@ final class StandInServer: URLProtocol, @unchecked Sendable {
         var visibility = "timeline"
         var isInAlbum = true
         var isTagged = false
+        var owner = "me"
     }
 
     struct State {
@@ -462,11 +629,27 @@ final class StandInServer: URLProtocol, @unchecked Sendable {
         var syncDelay: Double = 0
         var hasStream = true
         var requests: [String: Int] = [:]
+        /// The deletions, in the order they came in.
+        var deletions: [String] = []
+        var isTrashOff = false
+        var refusesAlbums = false
         /// Files that can be downloaded, and how many bytes are sent every tenth of a second.
         var files: [String: Int] = [:]
         var bytesPerStep = 100_000
         var hidesSize = false
         var failure: (status: Int, message: String)?
+        /// What other devices changed that a sync doesn't tell in full.
+        var albumName = "Album"
+        var tags = ["tag"]
+        var personName = "Ann"
+        var details: [String: Data] = [:]
+        /// The format of photos edited in Immich, whose edited version is one byte larger than the original.
+        var edited: [String: String] = [:]
+        var isAlbumShared = false
+        var albumChangedAt = "1"
+        var archiveWasEdited: Bool?
+        var runningThumbnails = 0
+        var mostThumbnailsAtOnce = 0
     }
 
     static func count(_ method: String, _ path: String) -> Int { state.withLock { $0.requests["\(method) \(path)"] ?? 0 } }
@@ -499,7 +682,11 @@ final class StandInServer: URLProtocol, @unchecked Sendable {
 
     override func startLoading() {
         let method = request.httpMethod ?? "GET", path = request.url!.path()
-        if path.hasSuffix("/original") { return sendFile(path.split(separator: "/").dropLast().last.map(String.init) ?? "") }
+        if path.hasSuffix("/original") { 
+            let id = path.split(separator: "/").dropLast().last.map(String.init) ?? ""
+            return sendFile(id, isEdited: request.url!.query()?.contains("edited=true") == true)
+        }
+        if path.hasSuffix("/thumbnail") { return sendThumbnail(path) }
         let isStream = path == "/api/sync/stream"
         let delay = Self.state.withLock { state in
             state.requests["\(method) \(path)", default: 0] += 1
@@ -522,15 +709,37 @@ final class StandInServer: URLProtocol, @unchecked Sendable {
         }
     }
 
-    private func sendFile(_ id: String) {
+    /// Every request made so far.
+    static var total: Int { state.withLock { $0.requests.values.reduce(0, +) } }
+
+    private func sendThumbnail(_ path: String) {
+        Self.state.withLock {
+            $0.requests["GET \(path)", default: 0] += 1
+            $0.runningThumbnails += 1
+            $0.mostThumbnailsAtOnce = max($0.mostThumbnailsAtOnce, $0.runningThumbnails)
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { [self] in
+            Self.state.withLock { $0.runningThumbnails -= 1 }
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: SelfTestRunner.makeSyntheticPNGData(width: 40, height: 30) ?? Data())
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    private func sendFile(_ id: String, isEdited: Bool) {
+        let format = isEdited ? Self.state.withLock { $0.edited[id] } : nil
+        Self.state.withLock { $0.requests["\(request.httpMethod ?? "GET") file", default: 0] += 1 }
         let (size, step, hidesSize, failure) = Self.state.withLock { ($0.files[id], $0.bytesPerStep, $0.hidesSize, $0.failure) }
-        let body = failure.map { Data("{\"message\":\"\($0.message)\"}".utf8) } ?? Data(count: size ?? 0)
+        let body = failure.map { Data("{\"message\":\"\($0.message)\"}".utf8) } ?? Data(count: (size ?? 0) + (format == nil ? 0 : 1))
+        var headers = hidesSize ? [:] : ["Content-Length": "\(body.count)"]
+        if let format { headers["Content-Disposition"] = "inline; filename*=UTF-8''\(id).\(format)" }
         let response = HTTPURLResponse(
             url: request.url!, statusCode: failure?.status ?? 200, httpVersion: nil,
-            headerFields: hidesSize ? [:] : ["Content-Length": "\(body.count)"]
+            headerFields: headers
         )!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        send(body, step: step)
+        send(request.httpMethod == "HEAD" ? Data() : body, step: step)
     }
 
     private func send(_ rest: Data, step: Int) {
@@ -574,6 +783,7 @@ final class StandInServer: URLProtocol, @unchecked Sendable {
                 if let failure = state.failure { return (failure.status, ["message": failure.message]) }
                 return (201, ["id": UUID().uuidString, "status": "created"])
             }
+            if method == "DELETE" { state.deletions.append(path) }
             if method != "GET", state.refuses { return (400, ["message": "Not found or no asset.delete access"]) }
             let ids = body["ids"] as? [String] ?? []
             let inAlbum = state.photos.filter { $0.value.isInAlbum && !$0.value.isTrashed && $0.value.visibility != "locked" }.keys.sorted()
@@ -583,15 +793,37 @@ final class StandInServer: URLProtocol, @unchecked Sendable {
                 if query.contains("tagId") { return photo.isTagged }
                 return query.contains("albumId") ? photo.isInAlbum : photo.visibility == "timeline"
             }.keys.sorted()
+            let album: [String: Any] = [
+                "id": "album", "albumName": state.albumName, "ownerId": "me", "assetCount": inAlbum.count,
+                "shared": state.isAlbumShared, "lastModifiedAssetTimestamp": state.albumChangedAt
+            ]
             switch (method, path) {
+            case ("GET", "/api/server/features"):
+                return (200, ["trash": !state.isTrashOff])
+            case ("DELETE", "/api/albums/album"):
+                if state.refusesAlbums { return (400, ["message": "Not found or no album.delete access"]) }
+            case ("GET", "/api/albums/album"):
+                return (200, album)
+            case ("POST", "/api/download/archive"):
+                state.archiveWasEdited = body["edited"] as? Bool
             case ("GET", "/api/albums"):
-                return (200, [["id": "album", "albumName": "Album", "ownerId": "me", "assetCount": inAlbum.count]])
+                if let asset = query.split(separator: "&").first(where: { $0.hasPrefix("assetId=") })?.dropFirst("assetId=".count) {
+                    return (200, inAlbum.contains(String(asset)) ? [album] : [])
+                }
+                return (200, [album])
+            case ("PUT", "/api/albums/album/assets"):
+                return (200, ids.map { id -> [String: Any] in
+                    if state.refusedIds.contains(id) { return ["id": id, "success": false, "error": "no_permission"] }
+                    if state.photos[id]?.isInAlbum == true { return ["id": id, "success": false, "error": "duplicate"] }
+                    state.photos[id]?.isInAlbum = true
+                    return ["id": id, "success": true]
+                })
             case ("GET", "/api/timeline/buckets"):
                 return (200, [["timeBucket": "2026-05-01", "count": listed.count]])
             case ("GET", "/api/timeline/bucket"):
                 return (200, [
                     "id": listed,
-                    "ownerId": listed.map { _ in "me" },
+                    "ownerId": listed.map { state.photos[$0]!.owner },
                     "fileCreatedAt": listed.map { _ in "2026-05-01T12:00:00.000Z" },
                     "isImage": listed.map { _ in true },
                     "thumbhash": listed.map { _ in NSNull() },
@@ -600,8 +832,18 @@ final class StandInServer: URLProtocol, @unchecked Sendable {
                     "visibility": listed.map { state.photos[$0]!.visibility }
                 ])
             case ("GET", "/api/tags"):
-                return (200, [["id": "tag", "name": "tag", "value": "tag"]])
-            case ("GET", "/api/memories"), ("GET", "/api/map/markers"):
+                return (200, state.tags.map { ["id": $0, "name": $0, "value": $0] })
+            case (_, "/api/sync/ack"):
+                break
+            case ("GET", "/api/users/me"):
+                return (200, ["id": "me", "email": "someone@stand-in.test", "name": "Someone"])
+            case ("GET", "/api/server/storage"):
+                return (200, ["diskSizeRaw": 1000, "diskUseRaw": 10])
+            case ("GET", "/api/people"):
+                return (200, ["people": [["id": "ann", "name": state.personName]], "total": 1])
+            case ("GET", _) where state.details[String(path.dropFirst("/api/assets/".count))] != nil:
+                return (200, (try? JSONSerialization.jsonObject(with: state.details[String(path.dropFirst("/api/assets/".count))]!)) ?? [:])
+            case ("GET", "/api/memories"), ("GET", "/api/map/markers"), ("GET", "/api/stacks"):
                 return (200, [Any]())
             case ("DELETE", "/api/albums/album/assets"):
                 return (200, ids.map { id in

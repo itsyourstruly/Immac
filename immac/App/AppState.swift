@@ -123,11 +123,17 @@ struct ServerProblem: Equatable {
 private final class PageListener {
     let isAffected: (SyncChanges) -> Bool
     let reload: AsyncStream<Void>.Continuation
+    /// Shows something a sync doesn't tell about.
+    let showsUnseen: Bool
+    /// Shows photos of other people, whose changes the server doesn't announce.
+    let showsOthers: Bool
     /// The last attempt didn't reach the server, so try again after the next sync that does.
     var needsRetry = false
 
-    init(isAffected: @escaping (SyncChanges) -> Bool, reload: AsyncStream<Void>.Continuation) {
+    init(isAffected: @escaping (SyncChanges) -> Bool, showsUnseen: Bool, showsOthers: Bool, reload: AsyncStream<Void>.Continuation) {
         self.isAffected = isAffected
+        self.showsUnseen = showsUnseen
+        self.showsOthers = showsOthers
         self.reload = reload
     }
 }
@@ -190,9 +196,9 @@ final class AppState {
 
     // Auth & Server State
     var isCheckingSession: Bool = true
-    var credentials: StoredCredentials?
+    var credentials: StoredCredentials? { didSet { accessChanged() } }
     var currentUser: UserResponseDTO?
-    var capabilities: APIKeyCapabilities = .full
+    var capabilities: APIKeyCapabilities = .full { didSet { accessChanged() } }
     var serverVersion: String?
     var storageSummary: StorageSummary?
     var isLoadingStorage: Bool = false
@@ -206,16 +212,38 @@ final class AppState {
     /// Signed in, but the server can't be reached or doesn't accept the sign-in.
     var isServerLost: Bool { isRejectedByServer || (credentials != nil && connectionMode == .disconnected) }
 
+    /// False while the app runs in the background without its window. Nothing for the window is kept or fetched then.
+    var isWindowOpen = true
+    @ObservationIgnored var windowMemory = WindowMemory()
+    @ObservationIgnored var pageMemory = PageMemory()
+    /// The window is opening, and its page should look like it did before.
+    @ObservationIgnored var isRestoringPage = false
+    /// May have changed since they were loaded.
+    @ObservationIgnored private var staleLists: ServerLists = .exceptStacks
+    @ObservationIgnored private var listLoads: [ServerLists: Task<(any Error)?, Never>] = [:]
+    @ObservationIgnored private var listLoadedAt: [ServerLists: Date] = [:]
+    /// False while the server doesn't let the app use the sync stream.
+    @ObservationIgnored private(set) var syncsEverything = false
+    /// Changes made here come back as events.
+    @ObservationIgnored private var lastOwnChange = Date.distantPast
+    /// Goes up when open panels should make sure that they are up to date.
+    private(set) var lookAgainCount = 0
+    @ObservationIgnored private var lastLook = Date.distantPast
+    @ObservationIgnored private var windowOpenedAt = Date()
+
     // Navigation & Grid Data
     var selectedSection: SidebarSection = .library
     var expandedSidebarGroups: Set<SidebarGroup> = Set(SidebarGroup.allCases)
-    var timelineAssets: [AssetRecord] = []
+    var timelineAssets: [AssetRecord] = [] { didSet { libraryPage = nil } }
     var favoriteAssets: [AssetRecord] = []
     var trashedAssets: [AssetRecord] = []
     var archivedAssets: [AssetRecord] = []
     var searchResults: [AssetRecord] = []
-    var expandedStackIds: Set<String> = []
-    var stackPrimaryMap: [String: String] = [:]
+    var expandedStackIds: Set<String> = [] { didSet { libraryPage = nil } }
+    var stackPrimaryMap: [String: String] = [:] { didSet { libraryPage = nil } }
+    @ObservationIgnored var viewerStart: ViewerStart?
+    /// What the Library shows, kept because the window asks for it with every scrolled pixel.
+    @ObservationIgnored private var libraryPage: (assets: [AssetRecord], showsImages: Bool, showsVideos: Bool)?
     /// How many photos of each stack the Library shows, without those that are gone or were moved.
     var stackCounts: [String: Int] {
         var counts: [String: Int] = [:]
@@ -242,9 +270,11 @@ final class AppState {
     @ObservationIgnored private var syncActivity = SyncActivity()
     @ObservationIgnored private var activityTask: Task<Void, Never>?
     @ObservationIgnored private var eventSyncTask: Task<Void, Never>?
-    @ObservationIgnored private var lastEventSync = Date.distantPast
-    var showAddToAlbumSheet: Bool = false
-    var showTagSheet: Bool = false
+    @ObservationIgnored private var hasWaitingEvents = false
+    @ObservationIgnored private var syncPace = SyncPace()
+    /// The items the "Add to Album" sheet is open for.
+    var albumPicker: PickedItems?
+    var tagPicker: PickedItems?
     var showUploadPopover: Bool = false
     var showAccountPopover: Bool = false
     var assetsRevision: Int = 0
@@ -252,7 +282,7 @@ final class AppState {
     var pendingLockIds: [String] = []
     /// Albums, people, tags and other pages load their own lists from the server, so changes made
     /// since then are kept here and applied by `current(_:in:)`.
-    private var assetChanges: [String: AssetChange] = [:]
+    private var assetChanges: [String: AssetChange] = [:] { didSet { libraryPage = nil } }
     private var assetRequests: [AssetRequest: Set<String>] = [:]
     /// Trashed while a sync was running, which may have read their old state before that.
     @ObservationIgnored private var trashedDuringSync: Set<String> = []
@@ -275,6 +305,7 @@ final class AppState {
     private(set) var searchResultsAreRanked: Bool = false
     @ObservationIgnored private var activeSearch: ActiveSearch?
     @ObservationIgnored private var searchNextPage: Int?
+    @ObservationIgnored private var searchRequest: Task<(records: [AssetRecord], nextPage: Int?), any Error>?
     @ObservationIgnored private var isLoadingMoreResults = false
     /// Changes with every new search, so answers to an older one can be dropped.
     @ObservationIgnored private var searchToken = UUID()
@@ -286,19 +317,31 @@ final class AppState {
     var heroPhase: HeroViewerPhase = .closed
     var viewerGeneration: UUID = UUID()
     var heroSourceRect: CGRect = .zero
-    var showInspector: Bool = false
+    var showInspector: Bool = false { didSet { hideSearchBesidesPanel() } }
     /// Set while the open photo is being edited.
-    var photoEditor: PhotoEditSession?
+    var photoEditor: PhotoEditSession? { didSet { hideSearchBesidesPanel() } }
+    /// Deleted on another device while the open one had unsaved changes.
+    @ObservationIgnored private var goneWhileEditing: Set<String> = []
     /// Changes when the open photo's own picture changes, so the viewer loads it again.
     var viewerContentRevision = 0
-    /// The info panel and the editor share the space on the right.
+    /// While the open photo is pulled down, the page shows through behind it.
+    var isViewerPulled = false
+    /// The info panel and the editor share the sidebar on the right.
     var isSidePanelOpen: Bool { showInspector || photoEditor != nil }
+
+    /// Right with the click, as the panel itself needs a moment before it moves.
+    private func hideSearchBesidesPanel() {
+        guard isSidePanelOpen, let window = gridBridge.overlayContainerView?.window else { return }
+        SidePanelSlide.hideSearch(in: window)
+    }
 
     // Callbacks registered by later phases (UploadManager, WebSocket, BackgroundScheduler)
     var onEnqueueUploads: (([URL]) -> Void)?
     var onOpenUploadPicker: (() -> Void)?
     var onCredentialsChanged: ((StoredCredentials?) -> Void)?
     var onSyncSettingsChanged: (() -> Void)?
+    /// After a sync that brought something from another device or person. Set only while the menu bar icon is there to show it.
+    @ObservationIgnored var onLibraryNews: (() -> Void)?
     var onBackgroundModeChanged: (() -> Void)?
     var onDropPopupChanged: (() -> Void)?
     /// For folders just added, says whether the files already in them should be uploaded.
@@ -312,16 +355,27 @@ final class AppState {
     var onOpenSettings: (() -> Void)?
     var onSelectAllRequested: (() -> Void)?
 
+    /// Set once the app's services run. Not used in the self-test.
+    @ObservationIgnored var realtime: ImmichWebSocketClient?
+
     // Geometry Bridge owned by PhotoGridCollectionView
     let gridBridge = GridGeometryBridge()
 
     private var hasBootstrapped: Bool = false
     private var toastTask: Task<Void, Never>?
-    @ObservationIgnored private var sessionTask: Task<Void, Never>?
+    /// Holds the realtime connection, or waits for the server to come back.
+    @ObservationIgnored private var connectionTask: Task<Void, Never>?
+    @ObservationIgnored private var connectionPause: Task<Void, Never>?
+    @ObservationIgnored private var reconnectDelay = ReconnectDelay()
+    @ObservationIgnored private var catchUp = CatchUp()
+    @ObservationIgnored private var catchUpTask: Task<Void, Never>?
     @ObservationIgnored private var syncAgainWhenDone = false
-    @ObservationIgnored private var serverCheck: Task<Void, Never>?
-    /// False while the storage bar shows the figures saved from last time.
-    @ObservationIgnored private var hasFreshStorage = false
+    @ObservationIgnored private var catchUpWhenDone = false
+    /// The storage bar shows the figures saved from last time, or photos were added or deleted since.
+    @ObservationIgnored private var isStorageStale = true
+    @ObservationIgnored private var storageTask: Task<Void, Never>?
+    @ObservationIgnored private var storageLoadedAt = Date.distantPast
+    @ObservationIgnored private var hasFreshServerVersion = false
 
     init(settings: AppSettings = .shared, api: ImmichAPIClient = ImmichAPIClient(), database: DatabaseManager? = nil) {
         self.settings = settings
@@ -343,8 +397,8 @@ final class AppState {
         }
         self.uploadManager.onAlbumsChanged = { [weak self] in
             Task { @MainActor in
-                guard let self, let list = try? await self.apiClient.fetchAlbums() else { return }
-                self.albums = list
+                self?.staleLists.insert(.albums)
+                self?.refreshShownLists()
             }
         }
         self.uploadManager.onRunningChanged = { [weak self] isRunning, hasFailures in
@@ -365,6 +419,13 @@ final class AppState {
         return viewerAssets[viewerCurrentIndex]
     }
 
+    /// What the open viewer began with. SwiftUI makes its view anew whenever the window changes, and only the first counts.
+    struct ViewerStart {
+        let images: ViewerImages
+        let image: NSImage?
+        let quality: Int
+    }
+
     var isViewerVisible: Bool {
         heroPhase != .closed
     }
@@ -375,7 +436,7 @@ final class AppState {
         }
         switch selectedSection {
         case .library:
-            return applyMediaTypeVisibilityFilter(filterCollapsedStacks(current(timelineAssets)))
+            return libraryPageAssets
         case .favorites:
             return applyMediaTypeVisibilityFilter(current(favoriteAssets))
         case .archive:
@@ -383,8 +444,19 @@ final class AppState {
         case .trash:
             return current(trashedAssets, in: [.trash])
         default:
-            return applyMediaTypeVisibilityFilter(filterCollapsedStacks(current(timelineAssets)))
+            return libraryPageAssets
         }
+    }
+
+    private var libraryPageAssets: [AssetRecord] {
+        // Reading them also makes a view that shows the list follow them
+        let all = timelineAssets, changes = assetChanges, expanded = expandedStackIds, covers = stackPrimaryMap
+        let showsImages = settings.showImagesInLibrary, showsVideos = settings.showVideosInLibrary
+        if let page = libraryPage, page.showsImages == showsImages, page.showsVideos == showsVideos { return page.assets }
+        _ = (changes, expanded, covers)
+        let assets = applyMediaTypeVisibilityFilter(filterCollapsedStacks(current(all)))
+        libraryPage = (assets, showsImages, showsVideos)
+        return assets
     }
 
     /// A page's list without the photos that have since gone to a place it doesn't show, and with up-to-date hearts.
@@ -406,8 +478,14 @@ final class AppState {
         return place == .library || place == .archive
     }
 
-    func albumContentsChanged() {
+    /// With an album, an open page of it loads its photos again.
+    func albumContentsChanged(in albumId: String? = nil) {
+        staleLists.insert(.albums)
         albumContentsRevision += 1
+        guard let albumId else { return }
+        var changes = SyncChanges()
+        changes.albums = [albumId]
+        for listener in pageListeners where listener.isAffected(changes) { listener.reload.yield() }
     }
 
     private func setPlace(_ place: AssetChange.Place?, of ids: some Sequence<String>) {
@@ -441,6 +519,8 @@ final class AppState {
                 if stackPrimaryMap[s] == a.id { shownCovers.insert(s) }
             }
         }
+        // Without a copy where there is nothing to leave out
+        guard counts.contains(where: { $1 > 1 && !expandedStackIds.contains($0) }) else { return assets }
         var seenStacks = Set<String>()
         var result: [AssetRecord] = []
         result.reserveCapacity(assets.count)
@@ -486,62 +566,123 @@ final class AppState {
         guard let stored = try? KeychainManager.shared.load() else { return }
         await apiClient.setCredentials(stored)
         storageSummary = settings.lastStorageSummary
+        serverVersion = settings.lastServerVersion
         reloadFromDatabase()
         credentials = stored
-        connect(with: stored)
+        catchUp.owe(at: Date())
+        keepConnected(verifying: true)
     }
 
-    /// Checks the saved sign-in, then syncs. If the server can't be reached, which is common just after
-    /// the Mac wakes or joins a network, it keeps trying with longer and longer pauses.
-    private func connect(with stored: StoredCredentials) {
-        sessionTask?.cancel()
-        sessionTask = Task {
-            var retryDelay = 2.0
-            while !Task.isCancelled {
+    /// Checks the saved sign-in if needed, then holds the realtime connection. While the server can't be reached,
+    /// which is common just after the Mac wakes or joins a network, it keeps trying with longer and longer pauses.
+    private func keepConnected(verifying: Bool, afterPause: Bool = false) {
+        connectionTask?.cancel()
+        reconnectDelay.reset()
+        connectionTask = Task {
+            var isVerified = !verifying
+            if afterPause { await pauseBeforeReconnecting() }
+            while !Task.isCancelled, let stored = credentials {
                 do {
-                    try await verifySession(stored)
+                    if !isVerified {
+                        try await verifySession(stored)
+                    } else if let error = await serverError() {
+                        throw error
+                    }
                     guard !Task.isCancelled else { return }
-                    isTryingServerAgain = false
-                    if connectionMode == .disconnected { connectionMode = .polling }
-                    onCredentialsChanged?(stored)
-                    await performDeltaSync()
-                    // A sync refreshes storage too, unless it failed
-                    if !hasFreshStorage { await refreshStorageAndServerInfo() }
-                    return
-                } catch ImmichAPIError.unauthorized {
-                    guard !Task.isCancelled else { return }
-                    isTryingServerAgain = false
-                    try? KeychainManager.shared.delete()
-                    await apiClient.setCredentials(nil)
-                    credentials = nil
-                    isRejectedByServer = true
-                    onCredentialsChanged?(nil)
-                    return
                 } catch {
                     guard !Task.isCancelled else { return }
                     isTryingServerAgain = false
+                    if !isVerified, case ImmichAPIError.unauthorized = error {
+                        await signInWasRejected()
+                        return
+                    }
                     serverProblem = ServerProblem(error)
                     connectionMode = .disconnected
-                    try? await Task.sleep(for: .seconds(retryDelay))
-                    retryDelay = min(retryDelay * 2, 60)
+                    await pauseBeforeReconnecting()
+                    continue
+                }
+
+                isTryingServerAgain = false
+                if connectionMode == .disconnected {
+                    connectionMode = .polling
+                    if settings.catchUpAutomatically { _ = catchUp.ask(at: Date()) }
+                }
+                if !isVerified {
+                    isVerified = true
+                    onCredentialsChanged?(stored)
+                    Task { await refreshStorageIfStale() }
+                }
+                guard usesRealtime, let realtime else {
+                    connectionTask = nil
+                    if catchUp.isOwed { catchUpSoon(after: 0) }
+                    return
+                }
+                // Usually connects at once and syncs then, so that no change slips in between
+                if catchUp.isOwed { catchUpSoon(after: 2) }
+                let start = ContinuousClock.now
+                await realtime.run()
+                guard !Task.isCancelled else { return }
+                catchUp.disconnected()
+                if connectionMode == .websocketConnected { connectionMode = .polling }
+                if ContinuousClock.now - start > .seconds(30) {
+                    reconnectDelay.reset()
+                } else if usesRealtime {
+                    await pauseBeforeReconnecting()
                 }
             }
+        }
+    }
+
+    private var usesRealtime: Bool { realtime != nil && settings.realtimeWebSocketEnabled && capabilities.canFollowChanges }
+
+    private func pauseBeforeReconnecting() async {
+        let delay = reconnectDelay.take()
+        let pause = Task { _ = try? await Task.sleep(for: .seconds(delay), tolerance: .seconds(delay / 10)) }
+        connectionPause = pause
+        await withTaskCancellationHandler { await pause.value } onCancel: { pause.cancel() }
+    }
+
+    private func signInWasRejected() async {
+        stopConnection()
+        try? KeychainManager.shared.delete()
+        await apiClient.setCredentials(nil)
+        credentials = nil
+        isRejectedByServer = true
+        onCredentialsChanged?(nil)
+    }
+
+    private func stopConnection() {
+        connectionTask?.cancel()
+        connectionTask = nil
+        catchUpTask?.cancel()
+        catchUpTask = nil
+        catchUp = CatchUp()
+    }
+
+    /// Starts or ends the realtime connection, to match the settings and sign-in.
+    func updateRealtime() {
+        guard credentials != nil else { return }
+        if usesRealtime {
+            if connectionTask == nil { keepConnected(verifying: false) }
+        } else {
+            Task { await realtime?.close() }
+            if connectionMode == .websocketConnected { connectionMode = .polling }
         }
     }
 
     /// Checks the sign-in and connects without waiting for the next attempt. If the server
     /// no longer accepts the sign-in, this leads to the sign-in page.
     func tryServerAgain() {
-        guard let credentials else { return }
-        serverCheck?.cancel()
+        guard credentials != nil else { return }
         isTryingServerAgain = true
-        connect(with: credentials)
+        catchUp.owe(at: Date())
+        keepConnected(verifying: true)
     }
 
     private func verifySession(_ stored: StoredCredentials) async throws {
         switch stored.authMode {
         case .sessionToken:
-            guard try await apiClient.validateToken() else { throw ImmichAPIError.unauthorized("Session expired") }
+            // Also tells whether the server still accepts the sign-in
             currentUser = try await apiClient.fetchCurrentUser()
             capabilities = .full
         case .apiKey:
@@ -555,46 +696,23 @@ final class AppState {
         }
     }
 
-    func realtimeStatusChanged(_ mode: ConnectionMode) {
-        guard mode != .websocketConnected else {
-            connectionMode = mode
-            Task { await realtimeConnected() }
-            return
-        }
-        // While the server is lost, `checkServer` finds out when it is back
-        guard connectionMode != .disconnected else { return }
-        connectionMode = .polling
-        if credentials != nil, settings.realtimeWebSocketEnabled { Task { await checkServer() } }
-    }
-
     /// Finds out whether the server can be reached. If not, keeps trying with longer and longer pauses until it can.
     func checkServer() async {
-        guard serverCheck == nil, credentials != nil, connectionMode != .disconnected,
-              let error = await serverError() else { return }
-        guard serverCheck == nil, credentials != nil, connectionMode != .websocketConnected else { return }
+        guard credentials != nil, connectionMode != .disconnected, let error = await serverError() else { return }
+        guard credentials != nil, connectionMode == .polling else {
+            // The realtime connection may be dead without knowing it
+            _ = await realtime?.check()
+            return
+        }
         serverProblem = ServerProblem(error)
         connectionMode = .disconnected
-        serverCheck = Task {
-            defer { serverCheck = nil }
-            var retryDelay = 2.0
-            while true {
-                try? await Task.sleep(for: .seconds(retryDelay))
-                retryDelay = min(retryDelay * 2, 60)
-                guard !Task.isCancelled, credentials != nil, connectionMode == .disconnected else { return }
-                guard let error = await serverError() else { break }
-                guard !Task.isCancelled else { return }
-                serverProblem = ServerProblem(error)
-            }
-            guard !Task.isCancelled, connectionMode == .disconnected else { return }
-            connectionMode = .polling
-            await performDeltaSync()
-        }
+        if connectionTask == nil { keepConnected(verifying: false, afterPause: true) }
     }
 
     /// What keeps the app from reaching the server, or `nil` if it answers.
     private func serverError() async -> (any Error)? {
         do {
-            _ = try await apiClient.fetchServerAbout()
+            updateServerVersion(try await apiClient.fetchServerAbout().version)
             return nil
         } catch ImmichAPIError.httpError(let status, let message) where status >= 500 {
             // The proxy in front of it answers, but the server doesn't
@@ -605,11 +723,41 @@ final class AppState {
         }
     }
 
-    /// Catches up on anything missed while the realtime connection was down.
-    func realtimeConnected() async {
-        if let last = settings.lastSyncedAt, Date().timeIntervalSince(last) < 60 { return }
-        guard !isSyncing else { return }
-        await performDeltaSync()
+    // MARK: Catching up
+
+    /// A new connection only reports what happens from now on, so fetch what was missed before.
+    func realtimeConnected() {
+        guard credentials != nil else { return }
+        connectionMode = .websocketConnected
+        catchUp.connected(at: Date())
+        if settings.catchUpAutomatically { _ = catchUp.ask(at: Date()) }
+        if catchUp.isOwed { catchUpSoon(after: 0.3) }
+    }
+
+    /// Reconnects without waiting, and catches up after the Mac was asleep, locked or without a network.
+    func systemChanged(_ event: SystemEvents.Event) {
+        guard credentials != nil, event != .volumesChanged else { return }
+        reconnectDelay.reset()
+        connectionPause?.cancel()
+        // Whatever ended the realtime connection leads to a sync when it is back
+        let needsSync = settings.catchUpAutomatically && (event != .networkChanged || !usesRealtime) && catchUp.ask(at: Date())
+        Task {
+            let isConnected = await realtime?.check() ?? false
+            if needsSync { catchUpSoon(after: !usesRealtime ? 2 : isConnected ? 0.5 : 5) }
+        }
+    }
+
+    /// Syncs once for everything that asked for it until then.
+    private func catchUpSoon(after delay: TimeInterval) {
+        catchUpTask?.cancel()
+        catchUpTask = Task {
+            try? await Task.sleep(for: .seconds(delay))
+            // While the server is lost, this waits until it is back
+            guard !Task.isCancelled, catchUp.isOwed, !(isSyncing && catchUp.isBeingFetched),
+                  credentials != nil, connectionMode != .disconnected, !isRejectedByServer else { return }
+            catchUpTask = nil
+            await performDeltaSync(isCatchUp: true)
+        }
     }
 
     func handleAuthenticated(
@@ -618,29 +766,30 @@ final class AppState {
         capabilities: APIKeyCapabilities,
         storage: StorageSummary?
     ) async {
-        sessionTask?.cancel()
-        serverCheck?.cancel()
+        stopConnection()
         isRejectedByServer = false
         isTryingServerAgain = false
         await apiClient.setCredentials(credentials)
+        await syncEngine?.signInChanged()
         self.credentials = credentials
         self.currentUser = user
         self.capabilities = capabilities
-        self.storageSummary = storage
+        if let storage { updateStorage(storage) }
+        isStorageStale = storage == nil
         self.connectionMode = .polling
         onCredentialsChanged?(credentials)
         reloadFromDatabase()
-        await refreshStorageAndServerInfo()
-        await performDeltaSync()
+        await refreshStorageIfStale()
+        await performDeltaSync(isCatchUp: true)
     }
 
     func signOut() async {
-        sessionTask?.cancel()
-        serverCheck?.cancel()
+        stopConnection()
         isRejectedByServer = false
         isTryingServerAgain = false
         eventSyncTask?.cancel()
         eventSyncTask = nil
+        hasWaitingEvents = false
         noteActivity { $0.eventsDropped(at: $1) }
         try? await apiClient.logout()
         try? KeychainManager.shared.delete()
@@ -652,11 +801,15 @@ final class AppState {
         capabilities = .full
         storageSummary = nil
         settings.lastStorageSummary = nil
-        hasFreshStorage = false
-        timelineAssets = []
-        favoriteAssets = []
-        trashedAssets = []
-        archivedAssets = []
+        settings.lastServerVersion = nil
+        serverVersion = nil
+        hasFreshServerVersion = false
+        storageTask?.cancel()
+        storageTask = nil
+        isStorageStale = true
+        storageLoadedAt = .distantPast
+        staleLists = .exceptStacks
+        clearLists()
         assetChanges = [:]
         resetSearchResults()
         selectedAssetIds = []
@@ -669,28 +822,58 @@ final class AppState {
         onCredentialsChanged?(nil)
     }
 
-    func refreshStorageAndServerInfo() async {
+    /// Asks for the storage figures once uploads and deletions have settled, and once for all of them.
+    func storageChanged() {
+        isStorageStale = true
+        guard isWindowOpen, storageTask == nil else { return }
+        storageTask = Task {
+            // The server also needs a moment to delete files
+            for _ in 0..<6 {
+                try? await Task.sleep(for: .seconds(10), tolerance: .seconds(1))
+                guard !Task.isCancelled else { return }
+                if !uploadManager.isProcessing { break }
+            }
+            storageTask = nil
+            await refreshStorageIfStale()
+        }
+    }
+
+    /// Without the window nobody sees the figures, so they wait for it.
+    func refreshStorageIfStale() async {
+        guard isStorageStale, isWindowOpen, !isLoadingStorage, credentials != nil else { return }
+        isStorageStale = false
         isLoadingStorage = true
         defer { isLoadingStorage = false }
-        if let user = try? await apiClient.fetchCurrentUser() {
-            self.currentUser = user
-            if let used = user.quotaUsageInBytes, let total = user.quotaSizeInBytes, total > 0 {
-                updateStorage(StorageSummary.fromQuota(used: used, total: total))
-            } else if let s = try? await apiClient.fetchServerStorage() {
-                updateStorage(StorageSummary.fromServer(s))
+        do {
+            // An account with a limit of its own shows that instead of the server's disk
+            if currentUser == nil || StorageSummary.quota(of: currentUser) != nil { currentUser = try await apiClient.fetchCurrentUser() }
+            if let quota = StorageSummary.quota(of: currentUser) {
+                updateStorage(quota)
+            } else {
+                updateStorage(StorageSummary.fromServer(try await apiClient.fetchServerStorage()))
             }
-        } else if let s = try? await apiClient.fetchServerStorage() {
-            updateStorage(StorageSummary.fromServer(s))
+        } catch {
+            isStorageStale = true
         }
-        if let about = try? await apiClient.fetchServerAbout() {
-            self.serverVersion = about.version
-        }
+    }
+
+    /// For the places that show the version. Connecting again after the server was gone also brings it.
+    func loadServerVersion() async {
+        guard credentials != nil, connectionMode != .disconnected, !hasFreshServerVersion,
+              let about = try? await apiClient.fetchServerAbout() else { return }
+        updateServerVersion(about.version)
+    }
+
+    private func updateServerVersion(_ version: String?) {
+        hasFreshServerVersion = true
+        if serverVersion != version { serverVersion = version }
+        if settings.lastServerVersion != version { settings.lastServerVersion = version }
     }
 
     private func updateStorage(_ summary: StorageSummary) {
         storageSummary = summary
         settings.lastStorageSummary = summary
-        hasFreshStorage = true
+        storageLoadedAt = Date()
     }
 
     // MARK: Sync activity
@@ -699,7 +882,7 @@ final class AppState {
     func syncNow() async {
         guard credentials != nil else { return }
         noteActivity { $0.syncAsked(at: $1) }
-        await performDeltaSync()
+        await performDeltaSync(isCatchUp: true, isAskedFor: true)
     }
 
     /// The server reported a change. Several in a row are fetched together: the first ones right away,
@@ -707,14 +890,21 @@ final class AppState {
     func serverChanged() {
         guard credentials != nil else { return }
         noteActivity { $0.eventArrived(at: $1) }
-        guard eventSyncTask == nil else { return }
-        let wait = max(0.3, 1.5 - Date().timeIntervalSince(lastEventSync))
+        hasWaitingEvents = true
+        if eventSyncTask == nil { scheduleEventSync() }
+    }
+
+    private func scheduleEventSync() {
+        eventSyncTask?.cancel()
+        eventSyncTask = nil
+        // A running sync may already have read past the change, so this comes again when that ends
+        guard hasWaitingEvents, !isSyncing else { return }
+        let wait = syncPace.wait(at: Date(), isInHurry: isWindowOpen && !uploadManager.isProcessing, lastOwnChange: lastOwnChange)
         eventSyncTask = Task {
-            try? await Task.sleep(for: .seconds(wait))
+            try? await Task.sleep(for: .seconds(wait), tolerance: .seconds(wait / 10))
             guard !Task.isCancelled else { return }
             eventSyncTask = nil
-            await performDeltaSync()
-            lastEventSync = Date()
+            await performDeltaSync(forEvents: true)
         }
     }
 
@@ -734,47 +924,89 @@ final class AppState {
         }
     }
 
-    func performDeltaSync(reset: Bool = false) async {
+    /// `forEvents` is for a sync that only follows what the server reported, `isCatchUp` for one after which nothing
+    /// from the time before may be missing. Without a window it takes its time, unless someone asked for it.
+    func performDeltaSync(
+        reset: Bool = false, forEvents: Bool = false, isCatchUp: Bool = false, isAskedFor: Bool = false
+    ) async {
         guard credentials != nil, let syncEngine else { return }
         guard !isSyncing else {
             // Something changed during a sync that may already have read past it, so sync once more afterwards
             syncAgainWhenDone = true
+            if isCatchUp { catchUpWhenDone = true }
             return
         }
+        let start = Date(), hadEvents = hasWaitingEvents
+        hasWaitingEvents = false
+        eventSyncTask?.cancel()
+        eventSyncTask = nil
+        catchUp.syncStarted(at: start)
         isSyncing = true
         var hasSucceeded = false, hasNews = false
         noteActivity { $0.syncStarted(at: $1) }
         defer {
             isSyncing = false
+            catchUp.syncEnded(startedAt: start, succeeded: hasSucceeded)
+            if hadEvents { syncPace.syncEnded(at: Date()) }
             noteActivity { $0.syncEnded(succeeded: hasSucceeded, hasNews: hasNews, at: $1) }
             trashedDuringSync = []
             if syncAgainWhenDone {
                 syncAgainWhenDone = false
-                Task { await performDeltaSync() }
+                let isCatchUp = catchUpWhenDone
+                catchUpWhenDone = false
+                Task { await performDeltaSync(isCatchUp: isCatchUp) }
+            } else {
+                scheduleEventSync()
             }
         }
 
+        let looksForNews = onLibraryNews != nil
         do {
-            let result = try await syncEngine.performSync(reset: reset)
+            let result = if isWindowOpen || isAskedFor {
+                try await syncEngine.performSync(reset: reset, lookingForNews: looksForNews)
+            } else {
+                try await atLowPriority { try await syncEngine.performSync(reset: reset, lookingForNews: looksForNews) }
+            }
             settings.lastSyncedAt = result.syncedAt
             isRejectedByServer = false
             hasSucceeded = true
             hasNews = !result.changes.isEmpty
-            apply(result.changes)
-            await refreshSupplementaryMetadata()
-            await refreshStorageAndServerInfo()
-            if result.assetsProcessed > 0 {
+            if result.isNews { onLibraryNews?() }
+            let hasNewRows = result.changes.hasNewRows || result.changes.isUnknown || !trashedDuringSync.isEmpty
+            if !trashedDuringSync.isEmpty { try? database?.markAssetsTrashed(ids: Array(trashedDuringSync), trashed: true) }
+            syncsEverything = !result.usedFallback
+            staleLists.formUnion(.affected(by: result.changes))
+            if isCatchUp { staleLists.formUnion(.unseenBySync) }
+            // Then the sync says little about what changed
+            if result.usedFallback, !forEvents || result.changes.isUnknown { staleLists.formUnion([.exceptStacks, .stacks]) }
+            if result.changes.changesStorage { storageChanged() }
+            guard isWindowOpen else {
+                // Nobody is looking, so the rest waits for the window
+                followChanges(result.changes)
+                return
+            }
+            apply(result.changes, reloading: hasNewRows)
+            if forEvents { staleLists.insert(.tags) }
+            refreshShownLists()
+            if forEvents || isCatchUp { lookAgain() }
+            // Others may use the same disk
+            if isCatchUp, Date().timeIntervalSince(storageLoadedAt) > 3600 {
+                isStorageStale = true
+                Task { await refreshStorageIfStale() }
+            }
+            // Not over the message that the photo being edited was deleted
+            if result.assetsProcessed > 0, goneWhileEditing.isEmpty {
                 showToast("Synced \(result.assetsProcessed) item\(result.assetsProcessed == 1 ? "" : "s")")
             }
         } catch {
             lastError = error.localizedDescription
             if case ImmichAPIError.unauthorized = error { isRejectedByServer = true } else { Task { await checkServer() } }
-            showToast("Sync error: \(error.localizedDescription)")
+            if isWindowOpen { showToast("Sync error: \(error.localizedDescription)") }
         }
     }
 
     func reloadFromDatabase() {
-        guard let db = database else { return }
+        guard isWindowOpen, let db = database else { return }
         if let timeline = try? db.fetchTimelineAssets(favoritesOnly: false) {
             self.timelineAssets = timeline
         }
@@ -790,30 +1022,88 @@ final class AppState {
         if let map = try? db.fetchStackPrimaryMap() {
             self.stackPrimaryMap = map
         }
-        followSyncedChanges()
+        followSyncedChanges(in: timelineAssets)
+        followSyncedChanges(in: archivedAssets)
+        assetsRevision += 1
+    }
+
+    /// Like `reloadFromDatabase`, for when only these photos and stacks are different.
+    func updateFromDatabase(_ ids: Set<String>, stacks: Set<String> = []) {
+        guard isWindowOpen, let database else { return }
+        guard ids.count <= SyncChanges.mostRows, let records = try? database.fetchAssets(ids: ids),
+              let covers = try? database.fetchStackCovers(ids: stacks) else { return reloadFromDatabase() }
+        func update(_ list: ReferenceWritableKeyPath<AppState, [AssetRecord]>, _ belongs: (AssetRecord) -> Bool) {
+            if let updated = LibraryList.updated(self[keyPath: list], replacing: ids, with: records.filter(belongs)) { self[keyPath: list] = updated }
+        }
+        update(\.timelineAssets) { !$0.isTrashed && $0.visibility.lowercased() == "timeline" }
+        update(\.favoriteAssets) { !$0.isTrashed && $0.isFavorite && $0.visibility.lowercased() != "locked" }
+        update(\.archivedAssets) { !$0.isTrashed && $0.visibility.lowercased() == "archive" }
+        update(\.trashedAssets) { $0.isTrashed }
+        if !stacks.isEmpty {
+            var map = stackPrimaryMap
+            for id in stacks { map[id] = covers[id] }
+            if map != stackPrimaryMap { stackPrimaryMap = map }
+        }
+        followSyncedChanges(in: records)
         assetsRevision += 1
     }
 
     /// A photo changed here may since have been restored, moved or marked as favorite on another device.
-    private func followSyncedChanges() {
+    private func followSyncedChanges(in assets: [AssetRecord]) {
         guard !assetChanges.isEmpty else { return }
         var changes = assetChanges
-        for (assets, place) in [(timelineAssets, AssetChange.Place.library), (archivedAssets, .archive)] {
-            for asset in assets where changes[asset.id] != nil {
-                changes[asset.id] = AssetChange(place: place, isFavorite: asset.isFavorite)
+        for asset in assets where changes[asset.id] != nil && !asset.isTrashed {
+            switch asset.visibility.lowercased() {
+            case "timeline": changes[asset.id] = AssetChange(place: .library, isFavorite: asset.isFavorite)
+            case "archive": changes[asset.id] = AssetChange(place: .archive, isFavorite: asset.isFavorite)
+            default: break
             }
         }
         if changes != assetChanges { assetChanges = changes }
     }
 
-    /// Brings every page up to date with what a sync found: gone photos leave at once, and an open page
-    /// that loads its own list loads it again if this concerns it.
-    private func apply(_ changes: SyncChanges) {
-        try? database?.markAssetsTrashed(ids: Array(trashedDuringSync), trashed: true)
+    private func followChanges(_ changes: SyncChanges) {
         var updated = assetChanges
         for (id, change) in changes.assets where !trashedDuringSync.contains(id) { updated[id] = change }
+        for id in changes.othersUpdated where updated[id]?.place == .trash { updated[id]?.place = nil }
         if updated != assetChanges { assetChanges = updated }
-        reloadFromDatabase()
+    }
+
+    func clearLists() {
+        timelineAssets = []
+        favoriteAssets = []
+        trashedAssets = []
+        archivedAssets = []
+    }
+
+    /// Fetches what waited for the window.
+    func windowContentsOpened() {
+        windowOpenedAt = Date()
+        // Changes that were in no hurry are now
+        if hasWaitingEvents { scheduleEventSync() }
+        refreshShownLists()
+        if Date().timeIntervalSince(storageLoadedAt) > 3600 { isStorageStale = true }
+        Task { await refreshStorageIfStale() }
+    }
+
+    /// Brings every page up to date with what a sync found: gone photos leave at once, and an open page
+    /// that loads its own list loads it again if this concerns it.
+    private func apply(_ changes: SyncChanges, reloading hasNewRows: Bool) {
+        followChanges(changes)
+        // Without details, what the server no longer lists is found by comparing
+        let known = changes.isUnknown && isViewerVisible ? libraryIds : []
+        defer {
+            var gone = Set(changes.assets.keys).union(trashedDuringSync).filter(isGoneFromViewer)
+            if !known.isEmpty { gone.formUnion(known.subtracting(libraryIds)) }
+            leaveInViewer(gone)
+        }
+        if hasNewRows {
+            if let rows = changes.rows, !changes.isUnknown {
+                updateFromDatabase(rows.assets.union(trashedDuringSync), stacks: rows.stacks)
+            } else {
+                reloadFromDatabase()
+            }
+        }
 
         let shownPlaces: Set<AssetChange.Place> = switch isSearchActive ? .favorites : selectedSection {
         case .library: [.library]
@@ -834,11 +1124,16 @@ final class AppState {
     }
 
     /// Loads a page's own list, then again whenever a sync brings changes that affect it, until the page closes.
-    /// `load` gets `true` when it should do so without showing progress.
-    func loadAndFollow(isAffected: @escaping (SyncChanges) -> Bool, load: (_ isQuiet: Bool) async throws -> Void) async {
+    /// `load` gets `true` when it should do so without showing progress. With `showsUnseen`, it also runs after each sync
+    /// for something the server reported, and when the app becomes active again. With `showsOthers`, changes to other
+    /// people's photos are looked for when the app becomes active, and with every sync.
+    func loadAndFollow(
+        showsUnseen: Bool = false, showsOthers: Bool = false,
+        isAffected: @escaping (SyncChanges) -> Bool, load: (_ isQuiet: Bool) async throws -> Void
+    ) async {
         // Changes that arrive while a load is running add up to a single one afterwards
         let (reloads, continuation) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
-        let listener = PageListener(isAffected: isAffected, reload: continuation)
+        let listener = PageListener(isAffected: isAffected, showsUnseen: showsUnseen, showsOthers: showsOthers, reload: continuation)
         pageListeners.append(listener)
         defer { pageListeners.removeAll { $0 === listener } }
 
@@ -860,27 +1155,89 @@ final class AppState {
         }
     }
 
-    func refreshSupplementaryMetadata() async {
-        async let albumsTask = try? apiClient.fetchAlbums()
-        async let peopleTask = try? apiClient.fetchPeople(withHidden: false)
-        async let tagsTask = try? apiClient.fetchTags()
-        async let citiesTask = try? apiClient.fetchSearchCities()
-        async let stacksTask = try? apiClient.fetchStacks()
+    // MARK: Lists from the server
 
-        let (fetchedAlbums, fetchedPeople, fetchedTags, fetchedCities, fetchedStacks) = await (
-            albumsTask, peopleTask, tagsTask, citiesTask, stacksTask
-        )
-        if let fetchedAlbums { self.albums = fetchedAlbums }
-        if let fetchedPeople { self.people = fetchedPeople.people }
-        if let fetchedTags { self.tags = fetchedTags }
-        if let fetchedCities { self.cities = fetchedCities }
-        if let fetchedStacks {
-            var map: [String: String] = [:]
-            for st in fetchedStacks {
-                map[st.id] = st.primaryAssetId
+    /// The lists on screen right now. The others are loaded when they are opened.
+    private var shownLists: ServerLists {
+        guard isWindowOpen else { return [] }
+        var shown: ServerLists = .stacks
+        switch selectedSection {
+        case .albums: shown.insert(.albums)
+        case .people: shown.insert(.people)
+        case .tags: shown.insert(.tags)
+        default: break
+        }
+        if albumPicker != nil { shown.insert(.albums) }
+        if tagPicker != nil { shown.insert(.tags) }
+        if isSearchActive { shown.formUnion([.people, .places]) }
+        return shown
+    }
+
+    /// Loads the lists on screen that may have changed since they were loaded.
+    func refreshShownLists() {
+        for list in ServerLists.each where staleLists.contains(list) && shownLists.contains(list) {
+            Task { await loadList(list) }
+        }
+    }
+
+    /// Refreshes what is on screen and could be out of date without a sync noticing, such as tags.
+    func becameActive() {
+        guard isWindowOpen, credentials != nil, connectionMode != .disconnected,
+              Date().timeIntervalSince(max(lastLook, windowOpenedAt)) > 3 else { return }
+        staleLists.formUnion(.unseenBySync)
+        refreshShownLists()
+        lookAgain()
+        if syncsEverything, pageListeners.contains(where: \.showsOthers) { Task { await performDeltaSync() } }
+    }
+
+    func lookAgain() {
+        lastLook = Date()
+        lookAgainCount += 1
+        for listener in pageListeners where listener.showsUnseen || (listener.showsOthers && !syncsEverything) { listener.reload.yield() }
+    }
+
+    /// For a page that shows a list. What is known is shown at once, and is asked for again if it may have changed.
+    func openList(_ list: ServerLists) async {
+        let isKnown = !staleLists.contains(list) && connectionMode == .websocketConnected && syncsEverything
+            && Date().timeIntervalSince(listLoadedAt[list] ?? .distantPast) < 300
+        if !isKnown { await loadList(list) }
+    }
+
+    /// Asked for again while it loads, a list is loaded once more afterwards. Returns what went wrong.
+    @discardableResult
+    func loadList(_ list: ServerLists) async -> (any Error)? {
+        staleLists.insert(list)
+        if let running = listLoads[list] { return await running.value }
+        let load = Task { () -> (any Error)? in
+            var problem: (any Error)?
+            while staleLists.contains(list) {
+                staleLists.remove(list)
+                do {
+                    try await fetchList(list)
+                    listLoadedAt[list] = Date()
+                } catch {
+                    staleLists.insert(list)
+                    problem = error
+                    break
+                }
             }
-            self.stackPrimaryMap = map
-            try? database?.upsertStacks(fetchedStacks.map { StackRecord(id: $0.id, ownerId: nil, primaryAssetId: $0.primaryAssetId) })
+            listLoads[list] = nil
+            return problem
+        }
+        listLoads[list] = load
+        return await load.value
+    }
+
+    private func fetchList(_ list: ServerLists) async throws {
+        switch list {
+        case .albums: albums = try await apiClient.fetchAlbums()
+        case .people: people = try await apiClient.fetchPeople(withHidden: false).people
+        case .tags: tags = try await apiClient.fetchTags()
+        case .places: cities = try await apiClient.fetchSearchCities()
+        default:
+            let stacks = try await apiClient.fetchStacks()
+            stackPrimaryMap = Dictionary(stacks.map { ($0.id, $0.primaryAssetId) }) { $1 }
+            try? database?.upsertStacks(stacks.map { StackRecord(id: $0.id, ownerId: nil, primaryAssetId: $0.primaryAssetId) })
         }
     }
 
@@ -941,6 +1298,8 @@ final class AppState {
 
     private func resetSearchPaging() {
         searchToken = UUID()
+        searchRequest?.cancel()
+        searchRequest = nil
         activeSearch = nil
         searchNextPage = nil
         isSearching = false
@@ -1060,7 +1419,9 @@ final class AppState {
                 }
                 search = .metadata(req)
             }
-            let (records, nextPage) = try await fetchSearchPage(search, page: 1)
+            let request = Task { try await fetchSearchPage(search, page: 1) }
+            searchRequest = request
+            let (records, nextPage) = try await request.value
             guard token == searchToken else { return }
             activeSearch = search
             searchNextPage = nextPage
@@ -1101,6 +1462,8 @@ final class AppState {
             assetRequests[kind]?.subtract(ids)
             gridBridge.dimmedAssetIds.formIntersection(Set(assetRequests.values.joined()))
         }
+        defer { lastOwnChange = Date() }
+        lastOwnChange = Date()
         return try await request()
     }
 
@@ -1160,27 +1523,68 @@ final class AppState {
     func moveToTrash(ids: [String], force: Bool = false) async -> Bool {
         let ids = ids.filter { !isBeingRemoved($0) }
         guard !ids.isEmpty else { return false }
-        let idSet = Set(ids)
         do {
-            try await whileWaiting(for: ids) { try await apiClient.deleteAssets(ids: ids, force: force) }
-            if force {
-                try? database?.deleteAssets(ids: ids, recordTombstone: true)
-            } else {
-                try? database?.markAssetsTrashed(ids: ids, trashed: true)
-                if isSyncing { trashedDuringSync.formUnion(idSet) }
-            }
-            setPlace(force ? .deleted : .trash, of: ids)
-            selectedAssetIds.subtract(idSet)
-            reloadFromDatabase()
-            albumContentsChanged()
-            searchResults.removeAll { idSet.contains($0.id) }
-            removeFromViewer(idSet)
+            try await delete(ids, force: force)
             showToast(force ? "Deleted permanently" : "Moved \(ids.count) item\(ids.count == 1 ? "" : "s") to Trash")
             return true
         } catch {
             showToast("Delete failed: \(error.localizedDescription)")
             return false
         }
+    }
+
+    private func delete(_ ids: [String], force: Bool) async throws {
+        let idSet = Set(ids)
+        try await whileWaiting(for: ids) { try await apiClient.deleteAssets(ids: ids, force: force) }
+        if force {
+            try? database?.deleteAssets(ids: ids, recordTombstone: true)
+        } else {
+            try? database?.markAssetsTrashed(ids: ids, trashed: true)
+            if isSyncing { trashedDuringSync.formUnion(idSet) }
+        }
+        setPlace(force ? .deleted : .trash, of: ids)
+        selectedAssetIds.subtract(idSet)
+        updateFromDatabase(idSet)
+        albumContentsChanged()
+        searchResults.removeAll { idSet.contains($0.id) }
+        removeFromViewer(idSet)
+        if force { storageChanged() }
+    }
+
+    /// Asks the server what is in an album now. Photos of other people are only counted, and so are ones of an unknown owner.
+    func albumContents(of albumId: String) async throws -> AlbumContents {
+        async let isTrashEnabled = apiClient.isTrashEnabled()
+        let assets = try await apiClient.fetchAlbumAssets(albumId: albumId).filter { $0.isTrashed != true }
+        let myId = currentUser?.id ?? credentials?.userId
+        let own = assets.filter { $0.ownerId != nil && $0.ownerId == myId }
+        return AlbumContents(ids: own.map(\.id), othersCount: assets.count - own.count, isPermanent: try await !isTrashEnabled)
+    }
+
+    /// Deletes an album, after moving `contents` to the trash. The album is kept when that fails.
+    func deleteAlbum(id: String, movingToTrash contents: [String] = []) async -> Bool {
+        if !contents.isEmpty {
+            guard !contents.contains(where: isBeingRemoved) else {
+                showToast("Some of these items are still being moved. Try again in a moment.")
+                return false
+            }
+            do {
+                try await delete(contents, force: false)
+            } catch {
+                showToast("The album was kept, because its items couldn't be moved to the trash: \(error.localizedDescription)", duration: 6)
+                return false
+            }
+        }
+        do {
+            try await apiClient.deleteAlbum(id: id)
+        } catch {
+            showToast(contents.isEmpty
+                ? "Delete failed: \(error.localizedDescription)"
+                : "The items were moved to the trash, but the album couldn't be deleted: \(error.localizedDescription)", duration: 6)
+            return false
+        }
+        selectedAssetIds.removeAll()
+        showToast(contents.isEmpty ? "Deleted album" : "Deleted album and moved \(contents.count) item\(contents.count == 1 ? "" : "s") to Trash")
+        return true
     }
 
     /// Shows the next photo if the open one is gone, otherwise stays on it.
@@ -1195,6 +1599,45 @@ final class AppState {
             viewerCurrentIndex = min(index, remaining.count - 1)
             if ids.contains(current.id), let next = currentViewerAsset { gridBridge.setHiddenAsset(next.id) }
         }
+    }
+
+    private var libraryIds: Set<String> {
+        Set(timelineAssets.map(\.id)).union(archivedAssets.map(\.id)).union(trashedAssets.map(\.id))
+    }
+
+    /// Whether a photo was deleted or locked away since the viewer opened with it.
+    private func isGoneFromViewer(_ id: String) -> Bool {
+        switch assetChanges[id]?.place {
+        case .deleted: true
+        case .trash: isSearchActive || selectedSection != .trash
+        case .locked: isSearchActive || selectedSection != .lockedFolder
+        default: false
+        }
+    }
+
+    /// Photos deleted on another device leave the viewer like ones deleted here. An open edit isn't lost:
+    /// the viewer moves on once it was saved or dropped.
+    private func leaveInViewer(_ ids: Set<String>) {
+        guard isViewerVisible, heroPhase != .dismissing, !ids.isEmpty else { return }
+        let gone = ids.intersection(viewerAssets.map(\.id))
+        guard !gone.isEmpty else { return }
+        if let session = photoEditor, gone.contains(session.asset.id) {
+            guard session.quitWarning == nil else {
+                goneWhileEditing.formUnion(gone)
+                let kind = session.asset.isVideo ? "video" : "photo"
+                showToast("This \(kind) was deleted on another device. Your edit is still here. Save it as a copy to keep it.", duration: 10)
+                return
+            }
+            photoEditor = nil
+        }
+        removeFromViewer(gone)
+    }
+
+    /// Moves on from a photo that was deleted while it was being edited.
+    func photoEditEnded() {
+        let gone = goneWhileEditing
+        goneWhileEditing = []
+        leaveInViewer(gone)
     }
 
     @discardableResult
@@ -1217,7 +1660,7 @@ final class AppState {
         trashedDuringSync.subtract(ids)
         selectedAssetIds.subtract(ids)
         setPlace(nil, of: ids)
-        reloadFromDatabase()
+        updateFromDatabase(Set(ids))
         albumContentsChanged()
         // The page may have loaded its photos while these were in the Trash
         for listener in pageListeners { listener.reload.yield() }
@@ -1227,7 +1670,7 @@ final class AppState {
         let ids = trashedAssets.map(\.id)
         guard !ids.contains(where: isBeingRemoved) else { return }
         do {
-            try await whileWaiting(for: ids) { try await apiClient.restoreAllTrash() }
+            try await whileWaiting(for: ids) { try await apiClient.restoreAllTrash(ids) }
             didRestore(ids)
             await performDeltaSync()
             showToast("Restored all items from Trash")
@@ -1240,11 +1683,12 @@ final class AppState {
         let ids = trashedAssets.map(\.id)
         guard !ids.contains(where: isBeingRemoved) else { return }
         do {
-            try await whileWaiting(for: ids) { try await apiClient.emptyTrash() }
+            try await whileWaiting(for: ids) { try await apiClient.emptyTrash(ids) }
             try? database?.deleteAssets(ids: ids, recordTombstone: true)
             setPlace(.deleted, of: ids)
             selectedAssetIds.subtract(ids)
-            reloadFromDatabase()
+            updateFromDatabase(Set(ids))
+            storageChanged()
             showToast("Trash emptied")
         } catch {
             showToast("Empty trash failed: \(error.localizedDescription)")
@@ -1279,13 +1723,14 @@ final class AppState {
         await downloadOriginal(asset, to: destURL)
     }
 
+    /// Saves the version that is shown: Immich's edited one if there is one, otherwise the untouched original.
     func downloadOriginal(_ asset: AssetRecord, to destURL: URL) async {
         let id = downloads.add([DownloadFile(size: asset.fileSizeInByte, folder: destURL.deletingLastPathComponent())])[0]
         do {
-            _ = try await downloads.run(id) { [apiClient] in
-                try await apiClient.downloadOriginalToFile(assetId: asset.id, destinationURL: destURL, probe: $0)
+            let file = try await downloads.run(id) { [apiClient] in
+                try await apiClient.downloadOriginalToFile(assetId: asset.id, destinationURL: destURL, edited: !asset.isVideo, probe: $0)
             }
-            showToast("Downloaded \(destURL.lastPathComponent)", duration: 5.0, revealFileURL: destURL)
+            showToast("Downloaded \(file.lastPathComponent)", duration: 5.0, revealFileURL: file)
         } catch {
             showToast("Download failed: \(error.localizedDescription)")
         }
@@ -1310,7 +1755,7 @@ final class AppState {
     func downloadOriginals(_ assets: [AssetRecord], to folderURL: URL) async {
         let ids = downloads.add(assets.map { DownloadFile(size: $0.fileSizeInByte, folder: folderURL) })
         do {
-            showToast("Downloading \(assets.count) originals…")
+            showToast("Downloading \(assets.count) items…")
             var lastSavedURL: URL?
             let fm = FileManager.default
             for (asset, id) in zip(assets, ids) {
@@ -1322,10 +1767,10 @@ final class AppState {
                     dest = folderURL.appendingPathComponent("\(stem)-\(asset.id.prefix(6)).\(ext)")
                 }
                 lastSavedURL = try await downloads.run(id) { [apiClient, dest] in
-                    try await apiClient.downloadOriginalToFile(assetId: asset.id, destinationURL: dest, probe: $0)
+                    try await apiClient.downloadOriginalToFile(assetId: asset.id, destinationURL: dest, edited: !asset.isVideo, probe: $0)
                 }
             }
-            showToast("Downloaded \(assets.count) originals", duration: 5.0, revealFileURL: lastSavedURL ?? folderURL)
+            showToast("Downloaded \(assets.count) items", duration: 5.0, revealFileURL: lastSavedURL ?? folderURL)
         } catch {
             downloads.failWaiting(ids, error)
             showToast("Download failed: \(error.localizedDescription)")
@@ -1394,14 +1839,7 @@ final class AppState {
         let myId = currentUser?.id ?? credentials?.userId
         if record.ownerId == nil || myId == nil || record.ownerId == myId {
             try? database?.upsertAssets([record])
-        }
-        if let idx = timelineAssets.firstIndex(where: { $0.id == record.id }) {
-            timelineAssets[idx] = record
-        }
-        if let idx = favoriteAssets.firstIndex(where: { $0.id == record.id }) {
-            if record.isFavorite { favoriteAssets[idx] = record } else { favoriteAssets.remove(at: idx) }
-        } else if record.isFavorite && !record.isTrashed {
-            favoriteAssets.insert(record, at: 0)
+            updateFromDatabase([record.id])
         }
         if let idx = searchResults.firstIndex(where: { $0.id == record.id }) {
             searchResults[idx] = record
@@ -1453,7 +1891,7 @@ final class AppState {
                 }
             }
             setPlace(AssetChange.Place(destination), of: ids)
-            reloadFromDatabase()
+            updateFromDatabase(idSet)
             // Immich takes locked photos out of every album
             if destination == .locked { albumContentsChanged() }
             showToast("Moved \(ids.count) item\(ids.count == 1 ? "" : "s") to \(destination.title)")
@@ -1546,6 +1984,7 @@ final class AppState {
     func openViewer(assets: [AssetRecord], selectedAssetId: String, sourceRect: CGRect?) {
         guard let index = assets.firstIndex(where: { $0.id == selectedAssetId }) else { return }
         viewerGeneration = UUID()
+        viewerStart = nil
         viewerAssets = assets
         viewerCurrentIndex = index
         heroSourceRect = gridBridge.rectForAsset(selectedAssetId) ?? sourceRect ?? .zero
@@ -1592,7 +2031,9 @@ final class AppState {
         gridBridge.setHiddenAsset(nil)
         viewerGeneration = UUID()
         heroPhase = .closed
+        viewerStart = nil
         photoEditor = nil
+        goneWhileEditing = []
         viewerAssets = []
         viewerCurrentIndex = 0
         showInspector = false
@@ -1621,6 +2062,9 @@ final class AppState {
 @Observable
 @MainActor
 final class GridGeometryBridge {
+    /// The sidebar on the right, which lies over the page.
+    @ObservationIgnored weak var sidePanelView: NSView?
+
     private final class WeakViewBox {
         weak var view: NSView?
         init(view: NSView) { self.view = view }
@@ -1632,10 +2076,21 @@ final class GridGeometryBridge {
     @ObservationIgnored var rectProvider: ((String, Bool) -> CGRect?)?
     @ObservationIgnored var scrollProvider: ((String) -> Void)?
     @ObservationIgnored var jumpToYProvider: ((CGFloat) -> Void)?
+    @ObservationIgnored var scrollYProvider: (() -> CGFloat?)?
     @ObservationIgnored var selectAllProvider: (() -> Void)?
     @ObservationIgnored var hiddenAssetProvider: ((String?) -> Void)?
     @ObservationIgnored var suppressMomentumProvider: (() -> Void)?
+    /// The thumbnail a photo's tile is showing, unless that is still a blurred placeholder.
+    @ObservationIgnored var thumbnailProvider: ((AssetRecord) -> NSImage?)?
+    /// Gives a tile that is still loading its thumbnail a picture to show until then.
+    @ObservationIgnored var stopgapProvider: ((AssetRecord, NSImage) -> Void)?
+    /// What the sign-in allows, which decides what a photo's menu offers.
+    @ObservationIgnored var access = GridAccess()
     @ObservationIgnored private var swiftUITileAnchors: [String: WeakViewBox] = [:]
+
+    /// Where a grid that is just appearing should be scrolled to.
+    @ObservationIgnored var initialScrollY: CGFloat? { didSet { didApplyInitialScroll = false } }
+    @ObservationIgnored var didApplyInitialScroll = false
 
     /// Observed by SwiftUI tile views (Memories, Places, etc.) to hide the active source tile during hero transitions.
     var hiddenHeroAssetId: String?
@@ -1645,6 +2100,22 @@ final class GridGeometryBridge {
         didSet { if dimmedAssetIds != oldValue { dimmedAssetsProvider?() } }
     }
     @ObservationIgnored var dimmedAssetsProvider: (() -> Void)?
+
+    /// Forgets the page that was on screen.
+    func releaseViews() {
+        rectProvider = nil
+        scrollProvider = nil
+        jumpToYProvider = nil
+        scrollYProvider = nil
+        selectAllProvider = nil
+        hiddenAssetProvider = nil
+        suppressMomentumProvider = nil
+        thumbnailProvider = nil
+        stopgapProvider = nil
+        dimmedAssetsProvider = nil
+        swiftUITileAnchors = [:]
+        hiddenHeroAssetId = nil
+    }
 
     func registerSwiftUITile(_ view: NSView, for assetId: String) {
         swiftUITileAnchors[assetId] = WeakViewBox(view: view)

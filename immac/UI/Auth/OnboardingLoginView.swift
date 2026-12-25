@@ -152,6 +152,15 @@ struct OnboardingLoginView: View {
                                 Text("Sent strictly via the x-api-key header and stored in macOS Keychain.")
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
+                                Label {
+                                    Text(APIKeyCapabilities.signInNote)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                } icon: {
+                                    Image(systemName: "info.circle")
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 4)
                             }
                         }
 

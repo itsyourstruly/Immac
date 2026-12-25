@@ -22,6 +22,16 @@ struct WatchedFolderRecord: Codable, Equatable {
         return result
     }
 
+    /// The media among these files, and inside those that are folders. Leaves out files that are gone.
+    static func signatures(at paths: Set<String>) -> [String: String] {
+        paths.reduce(into: [:]) { result, path in
+            let url = URL(fileURLWithPath: path)
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isHiddenKey]),
+                  values.isRegularFile == true || values.isDirectory == true, values.isHidden != true else { return }
+            result.merge(signatures(in: url)) { _, new in new }
+        }
+    }
+
     static func fileURL(for folderId: UUID) -> URL? {
         guard let base = try? DatabaseManager.defaultDatabaseURL().deletingLastPathComponent() else { return nil }
         let directory = base.appendingPathComponent("watched-folders", isDirectory: true)
@@ -62,30 +72,37 @@ struct WatchedFolderRecord: Codable, Equatable {
     }
 }
 
-/// Runs one monitor per watched folder, and keeps an eye out for folders that went missing.
+/// Runs one monitor per watched folder, and notices when missing folders return.
 @MainActor
 final class WatchedFolders {
     private var folders: [WatchedFolder] = []
     private var catchUp = true
     private var monitors: [UUID: WatchedFolderMonitor] = [:]
+    /// Report when something appears where a missing folder was.
+    private var returnEvents: [UUID: FolderEvents] = [:]
     /// Folders watched since the app started. What was added while one was missing is uploaded even without `catchUp`.
     private var watchedBefore: Set<UUID> = []
     private var missing: Set<UUID> = [] {
         didSet { if missing != oldValue { onMissingChanged(missing) } }
     }
-    private var retryTask: Task<Void, Never>?
+    private var slowCheck: Task<Void, Never>?
     private let onNewMediaDetected: @MainActor ([URL]) -> Void
     private let onMissingChanged: @MainActor (Set<UUID>) -> Void
-    private let onMoved: @MainActor (UUID, String) -> Void
+    /// The folder's new path or a renewed bookmark.
+    private let onFolderChanged: @MainActor (WatchedFolder) -> Void
+
+    /// For what macOS doesn't report: files that other computers put on a network volume, and
+    /// missing folders this app has had no access to since it started.
+    private static let slowInterval = Duration.seconds(300)
 
     init(
         onNewMediaDetected: @escaping @MainActor ([URL]) -> Void,
         onMissingChanged: @escaping @MainActor (Set<UUID>) -> Void,
-        onMoved: @escaping @MainActor (UUID, String) -> Void
+        onFolderChanged: @escaping @MainActor (WatchedFolder) -> Void
     ) {
         self.onNewMediaDetected = onNewMediaDetected
         self.onMissingChanged = onMissingChanged
-        self.onMoved = onMoved
+        self.onFolderChanged = onFolderChanged
     }
 
     /// Starts and stops monitors to match `folders`. `uploadExisting` holds the answer given for folders
@@ -93,6 +110,7 @@ final class WatchedFolders {
     func update(_ folders: [WatchedFolder], catchUp: Bool, uploadExisting: [UUID: Bool] = [:]) {
         for id in Set(self.folders.map(\.id)).subtracting(folders.map(\.id)) {
             monitors.removeValue(forKey: id)?.stop()
+            returnEvents[id] = nil
             missing.remove(id)
             watchedBefore.remove(id)
             if let url = WatchedFolderRecord.fileURL(for: id) { try? FileManager.default.removeItem(at: url) }
@@ -102,14 +120,15 @@ final class WatchedFolders {
         for folder in folders where monitors[folder.id] == nil {
             open(folder, uploadExisting: uploadExisting[folder.id])
         }
-        retryMissing()
+        updateSlowCheck()
     }
 
     func stopAll() {
-        retryTask?.cancel()
-        retryTask = nil
+        slowCheck?.cancel()
+        slowCheck = nil
         monitors.values.forEach { $0.stop() }
         monitors = [:]
+        returnEvents = [:]
         folders = []
         missing = []
         watchedBefore = []
@@ -119,83 +138,120 @@ final class WatchedFolders {
         monitors.values.forEach { $0.markHandled(url) }
     }
 
+    /// Looks whether folders went away or came back, and with `rescanning` also for files that weren't reported.
+    func check(rescanning: Bool) {
+        for folder in folders {
+            guard let monitor = monitors[folder.id] else {
+                open(folder)
+                continue
+            }
+            if !monitor.isInPlace {
+                rootChanged(folder.id)
+            } else if rescanning {
+                monitor.scanAll()
+            }
+        }
+        updateSlowCheck()
+    }
+
     private func open(_ folder: WatchedFolder, uploadExisting: Bool? = nil) {
         let id = folder.id
         let monitor = WatchedFolderMonitor(onNewMediaDetected: onNewMediaDetected) { [weak self] in
-            self?.folderWentAway(id)
+            self?.rootChanged(id)
         }
-        guard let path = monitor.start(folder, catchUp: catchUp || watchedBefore.contains(id), uploadExisting: uploadExisting) else {
+        guard let current = monitor.start(folder, catchUp: catchUp || watchedBefore.contains(id), uploadExisting: uploadExisting) else {
             missing.insert(id)
+            if returnEvents[id] == nil {
+                returnEvents[id] = FolderEvents(path: WatchedFolderMonitor.realPath(of: folder.path)) { @Sendable [weak self] changes in
+                    guard changes.contains(where: { $0.kind == .root }) else { return }
+                    Task { @MainActor in self?.rootChanged(id) }
+                }
+            }
             return
         }
         monitors[id] = monitor
+        returnEvents[id] = nil
         watchedBefore.insert(id)
         missing.remove(id)
-        if path != folder.path {
-            if let index = folders.firstIndex(where: { $0.id == id }) { folders[index].path = path }
-            onMoved(id, path)
+        if current != folder {
+            if let index = folders.firstIndex(where: { $0.id == id }) { folders[index] = current }
+            onFolderChanged(current)
         }
     }
 
     /// A folder that was only renamed or moved is followed to its new place.
-    private func folderWentAway(_ id: UUID) {
+    private func rootChanged(_ id: UUID) {
         monitors.removeValue(forKey: id)?.stop()
         guard let folder = folders.first(where: { $0.id == id }) else { return }
         open(folder)
-        retryMissing()
+        updateSlowCheck()
     }
 
-    /// Nothing tells the app when a deleted folder is put back or a disk is connected again, so look now and then.
-    private func retryMissing() {
-        guard !missing.isEmpty, retryTask == nil else { return }
-        retryTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
-                guard !Task.isCancelled, let self else { return }
-                for folder in self.folders where self.missing.contains(folder.id) { self.open(folder) }
-                if self.missing.isEmpty { break }
+    private func updateSlowCheck() {
+        let isNeeded = !missing.isEmpty || monitors.values.contains(where: \.isOnNetwork)
+        if !isNeeded {
+            slowCheck?.cancel()
+            slowCheck = nil
+        } else if slowCheck == nil {
+            slowCheck = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: Self.slowInterval, tolerance: .seconds(60))
+                    guard !Task.isCancelled, let self else { return }
+                    for monitor in self.monitors.values where monitor.isOnNetwork { monitor.scanAll() }
+                    self.check(rescanning: false)
+                }
             }
-            self?.retryTask = nil
         }
     }
 }
 
-/// Watches one folder using a security-scoped bookmark and `DispatchSource` filesystem events.
+/// Watches one folder using a security-scoped bookmark and file system events, and looks only at what changed.
 @MainActor
 final class WatchedFolderMonitor {
-    nonisolated(unsafe) private var source: DispatchSourceFileSystemObject?
-    nonisolated(unsafe) private var fileDescriptor: Int32 = -1
     nonisolated(unsafe) private var activeURL: URL?
+    private var events: FolderEvents?
+    private var identity: Identity?
+    private(set) var isOnNetwork = false
     private var recordURL: URL?
     private var record = WatchedFolderRecord(folderPath: "")
     /// Files handed to the upload queue since monitoring started, with their signatures.
     private var queued: [String: String] = [:]
-    /// New files seen by the last scan. A file is queued once it stops changing between two scans.
+    /// New files seen by the last look. A file is queued once it stops changing between two looks.
     private var settling: [String: String] = [:]
+    /// Files and folders that changed since the last look.
+    private var changedPaths: Set<String> = []
+    private var needsFullScan = false
     /// Set until the files already in the folder have been recorded as handled, even if a scan is interrupted.
     private var recordExistingFirst = false
     private var scanTask: Task<Void, Never>?
     private var saveTask: Task<Void, Never>?
     private let onNewMediaDetected: @MainActor ([URL]) -> Void
-    private let onFolderGone: @MainActor () -> Void
+    private let onRootChanged: @MainActor () -> Void
 
-    init(onNewMediaDetected: @escaping @MainActor ([URL]) -> Void, onFolderGone: @escaping @MainActor () -> Void) {
+    /// Tells a folder from a new one with the same name.
+    private struct Identity: Equatable {
+        let file: ino_t, device: dev_t
+
+        init?(_ url: URL) {
+            var info = stat()
+            guard stat(url.path, &info) == 0 else { return nil }
+            (file, device) = (info.st_ino, info.st_dev)
+        }
+    }
+
+    init(onNewMediaDetected: @escaping @MainActor ([URL]) -> Void, onRootChanged: @escaping @MainActor () -> Void) {
         self.onNewMediaDetected = onNewMediaDetected
-        self.onFolderGone = onFolderGone
+        self.onRootChanged = onRootChanged
     }
 
     deinit {
-        source?.cancel()
-        if source == nil && fileDescriptor >= 0 {
-            close(fileDescriptor)
-        }
         activeURL?.stopAccessingSecurityScopedResource()
     }
 
     /// Starts watching. Files added since last time are uploaded when `catchUp` is on. Files that were there
     /// before the folder was first watched are only uploaded when `uploadExisting` is true.
-    /// Returns where the folder is now, or nil if it is missing.
-    func start(_ folder: WatchedFolder, catchUp: Bool, uploadExisting: Bool?) -> String? {
+    /// Returns the folder with its current path and a bookmark that works, or nil if it is missing.
+    func start(_ folder: WatchedFolder, catchUp: Bool, uploadExisting: Bool?) -> WatchedFolder? {
         var isStale = false
         guard let url = try? URL(
             resolvingBookmarkData: folder.bookmark,
@@ -204,15 +260,19 @@ final class WatchedFolderMonitor {
             bookmarkDataIsStale: &isStale
         ) else { return nil }
         guard url.startAccessingSecurityScopedResource() else { return nil }
-
-        let fd = Self.isAvailable(url) ? Darwin.open(url.path, O_EVTONLY) : -1
-        guard fd >= 0 else {
+        guard Self.isAvailable(url), let identity = Identity(url) else {
             url.stopAccessingSecurityScopedResource()
             return nil
         }
 
-        self.activeURL = url
-        self.fileDescriptor = fd
+        var current = folder
+        current.path = url.path
+        // A folder that was deleted and put back needs a new one, or the access is lost after a restart
+        if isStale, let renewed = try? url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) {
+            current.bookmark = renewed
+        }
+
+        watch(url, identity: identity)
         self.recordURL = WatchedFolderRecord.fileURL(for: folder.id)
         let saved = WatchedFolderRecord.load(movedTo: url, from: recordURL)
             ?? WatchedFolderRecord.load(for: url, from: WatchedFolderRecord.legacyFileURL())
@@ -224,27 +284,29 @@ final class WatchedFolderMonitor {
             self.recordExistingFirst = saved == nil || uploadExisting == false || !catchUp
         }
 
-        let src = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .rename, .extend, .delete, .revoke],
-            queue: .global(qos: .utility)
-        )
-        // These run in the background, so they must not count as main-thread code
-        src.setEventHandler { @Sendable [weak self] in
-            Task { @MainActor in
-                self?.folderChanged()
-            }
-        }
-        src.setCancelHandler { @Sendable in
-            close(fd)
-        }
-        self.source = src
-        src.resume()
-
         // Until existing files are recorded, an empty record on disk would make them all look new next time
         if !recordExistingFirst { scheduleSave() }
-        scheduleScan()
-        return url.path
+        scanAll()
+        return current
+    }
+
+    private func watch(_ url: URL, identity: Identity) {
+        activeURL = url
+        self.identity = identity
+        isOnNetwork = (try? url.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == false
+        let realRoot = Self.realPath(of: url.path), root = url.standardizedFileURL.path
+        events = FolderEvents(path: realRoot) { @Sendable [weak self] changes in
+            // Paths written like those a scan finds
+            let changes = changes.map { FolderEvents.Change(path: root + $0.path.dropFirst(realRoot.count), kind: $0.kind) }
+            Task { @MainActor in self?.folderChanged(changes) }
+        }
+    }
+
+    /// Without links such as /tmp, which is how macOS reports changes.
+    static func realPath(of path: String) -> String {
+        guard let resolved = realpath(path, nil) else { return path }
+        defer { free(resolved) }
+        return String(cString: resolved)
     }
 
     /// A folder in the Trash counts as deleted, although it can still be opened there.
@@ -254,19 +316,33 @@ final class WatchedFolderMonitor {
             && !url.pathComponents.contains { $0 == ".Trash" || $0 == ".Trashes" }
     }
 
-    private func folderChanged() {
-        guard let folder = activeURL else { return }
-        if Self.isAvailable(folder), isStillOpen(folder) { scheduleScan() } else { onFolderGone() }
+    /// False when the folder is gone, or was replaced by a new one with the same name.
+    var isInPlace: Bool {
+        guard let activeURL else { return false }
+        return Self.isAvailable(activeURL) && Identity(activeURL) == identity
     }
 
-    /// False when the folder was replaced by a new one with the same name, which sends no events here.
-    private func isStillOpen(_ folder: URL) -> Bool {
-        var opened = stat(), current = stat()
-        return fstat(fileDescriptor, &opened) == 0 && stat(folder.path, &current) == 0
-            && opened.st_ino == current.st_ino && opened.st_dev == current.st_dev
+    private func folderChanged(_ changes: [FolderEvents.Change]) {
+        guard activeURL != nil else { return }
+        if changes.contains(where: { $0.kind == .root }), !isInPlace { return onRootChanged() }
+        for change in changes {
+            switch change.kind {
+            case .file where !StreamingUploadBuilder.isSupportedMedia(change.path): break
+            case .file, .folder: changedPaths.insert(change.path)
+            case .root, .unknown: needsFullScan = true
+            }
+        }
+        scheduleScan()
+    }
+
+    /// Looks through the whole folder, for files that weren't reported.
+    func scanAll() {
+        needsFullScan = true
+        scheduleScan()
     }
 
     func stop() {
+        events = nil
         scanTask?.cancel()
         scanTask = nil
         if saveTask != nil {
@@ -276,13 +352,7 @@ final class WatchedFolderMonitor {
         }
         queued = [:]
         settling = [:]
-        if let src = source {
-            src.cancel()
-            source = nil
-        } else if fileDescriptor >= 0 {
-            close(fileDescriptor)
-        }
-        fileDescriptor = -1
+        changedPaths = []
         if let url = activeURL {
             url.stopAccessingSecurityScopedResource()
             activeURL = nil
@@ -307,21 +377,26 @@ final class WatchedFolderMonitor {
     }
 
     private func scheduleScan() {
-        scanTask?.cancel()
-        guard let folder = activeURL else { return }
-        scanTask = Task {
+        guard scanTask == nil, needsFullScan || !changedPaths.isEmpty, let folder = activeURL else { return }
+        scanTask = Task(priority: .utility) {
             if recordExistingFirst {
                 let found = await Task.detached(priority: .utility) { WatchedFolderRecord.signatures(in: folder) }.value
+                guard !Task.isCancelled else { return }
                 // An empty answer from a deleted folder must not count as "nothing was here"
-                guard !Task.isCancelled, Self.isAvailable(folder) else { return }
+                guard Self.isAvailable(folder) else { return scanTask = nil }
                 record.handled.merge(found) { _, new in new }
                 recordExistingFirst = false
                 scheduleSave()
             }
-            while true {
+            while needsFullScan || !changedPaths.isEmpty || !settling.isEmpty {
                 try? await Task.sleep(for: .seconds(1.5))
                 guard !Task.isCancelled else { return }
-                let found = await Task.detached(priority: .utility) { WatchedFolderRecord.signatures(in: folder) }.value
+                let isFull = needsFullScan, paths = changedPaths.union(settling.keys)
+                needsFullScan = false
+                changedPaths = []
+                let found = await Task.detached(priority: .utility) {
+                    isFull ? WatchedFolderRecord.signatures(in: folder) : WatchedFolderRecord.signatures(at: paths)
+                }.value
                 guard !Task.isCancelled else { return }
 
                 let new = found.filter { record.handled[$0.key] != $0.value && queued[$0.key] != $0.value }
@@ -331,8 +406,8 @@ final class WatchedFolderMonitor {
                     queued.merge(ready) { _, new in new }
                     onNewMediaDetected(ready.keys.sorted().map { URL(fileURLWithPath: $0) })
                 }
-                if settling.isEmpty { return }
             }
+            scanTask = nil
         }
     }
 }

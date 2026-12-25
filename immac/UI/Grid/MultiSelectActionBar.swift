@@ -6,6 +6,8 @@ struct MultiSelectActionBar: View {
     let canDelete: Bool
     let canUpdate: Bool
     var canDownload: Bool = true
+    var canAddToAlbum: Bool = true
+    var canTag: Bool = true
     let onFavorite: () -> Void
     let onAddToAlbum: () -> Void
     let onTag: () -> Void
@@ -41,23 +43,27 @@ struct MultiSelectActionBar: View {
                 .disabled(!canDelete)
             } else {
                 // Order: Add to Album, Tag, Download, Favorite, Share, Trash, X
-                Button {
-                    onAddToAlbum()
-                } label: {
-                    Image(systemName: "rectangle.stack.badge.plus")
-                        .frame(width: 26, height: 26)
+                if canAddToAlbum {
+                    Button {
+                        onAddToAlbum()
+                    } label: {
+                        Image(systemName: "rectangle.stack.badge.plus")
+                            .frame(width: 26, height: 26)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Add to Album")
                 }
-                .buttonStyle(.borderless)
-                .help("Add to Album")
 
-                Button {
-                    onTag()
-                } label: {
-                    Image(systemName: "tag")
-                        .frame(width: 26, height: 26)
+                if canTag {
+                    Button {
+                        onTag()
+                    } label: {
+                        Image(systemName: "tag")
+                            .frame(width: 26, height: 26)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Tags")
                 }
-                .buttonStyle(.borderless)
-                .help("Tags")
 
                 Button {
                     showDownloadPopover.toggle()

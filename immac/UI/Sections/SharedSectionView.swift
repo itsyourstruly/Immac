@@ -19,6 +19,12 @@ struct SharedSectionView: View {
 
     private let columns = [GridItem(.adaptive(minimum: 190, maximum: 260), spacing: 18)]
 
+    init(appState: AppState) {
+        self.appState = appState
+        _tab = State(initialValue: appState.remembered(\.sharedTab) ?? .albums)
+        _selectedAlbum = State(initialValue: appState.remembered(\.sharedAlbum) ?? nil)
+    }
+
     var body: some View {
         Group {
             if let album = selectedAlbum {
@@ -34,9 +40,11 @@ struct SharedSectionView: View {
                 overview
             }
         }
+        .onChange(of: tab, initial: true) { appState.pageMemory.sharedTab = tab }
+        .onChange(of: selectedAlbum, initial: true) { appState.pageMemory.sharedAlbum = selectedAlbum }
         .task {
             await appState.loadAndFollow { changes in
-                changes.hasAlbumEdits || !changes.albums.isEmpty || !changes.assets.isEmpty
+                changes.hasAlbumEdits || !changes.albums.isEmpty || !changes.assets.isEmpty || !changes.othersUpdated.isEmpty
             } load: { isQuiet in
                 if isQuiet { await loadSharedAlbums() } else { await loadAll() }
             }
@@ -186,6 +194,7 @@ struct SharedSectionView: View {
         if let list = try? await appState.apiClient.fetchAlbums(shared: true) {
             let shared = list.filter { $0.shared != false }
             if shared != sharedAlbums { sharedAlbums = shared }
+            if let album = selectedAlbum, let latest = shared.first(where: { $0.id == album.id }) { selectedAlbum = latest }
         }
     }
 

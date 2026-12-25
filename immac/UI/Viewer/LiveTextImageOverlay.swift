@@ -358,7 +358,9 @@ struct LiveTextImageOverlay: NSViewRepresentable {
                 guard !Task.isCancelled, !lines.isEmpty else { return }
                 view?.setLines(lines)
 
-                guard quality < 3, let loaded = await loadOriginal(), let original = Self.cgImage(loaded),
+                // The original can be a large download, so only for a photo that is looked at
+                try? await Task.sleep(for: .milliseconds(800))
+                guard !Task.isCancelled, quality < 3, let loaded = await loadOriginal(), let original = Self.cgImage(loaded),
                       Self.sameShape(preview, original) else { return }
                 let sharper = await Self.read(original)
                 guard !Task.isCancelled, !sharper.isEmpty else { return }

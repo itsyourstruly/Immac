@@ -6,7 +6,8 @@ struct AssetInfoInspectorView: View {
     @Bindable var appState: AppState
 
     @State private var detailedDTO: AssetResponseDTO?
-    @State private var faces: [AssetFaceDTO] = []
+    @State private var people: [PersonDTO] = []
+    @State private var hasOpened = false
     @State private var descriptionText: String = ""
     @State private var latitudeText: String = ""
     @State private var longitudeText: String = ""
@@ -68,8 +69,13 @@ struct AssetInfoInspectorView: View {
                         .padding(8)
                         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
 
-                    DatePicker("Captured", selection: $captureDate, displayedComponents: [.date, .hourAndMinute])
-                        .font(.caption)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Captured")
+                            .foregroundStyle(.secondary)
+                        DatePicker("Captured", selection: $captureDate, displayedComponents: [.date, .hourAndMinute])
+                            .labelsHidden()
+                    }
+                    .font(.caption)
 
                     HStack {
                         Text("Rating")
@@ -167,7 +173,7 @@ struct AssetInfoInspectorView: View {
                 }
 
                 // Detected Faces
-                if !faces.isEmpty {
+                if !people.isEmpty {
                     Divider()
                     VStack(alignment: .leading, spacing: 8) {
                         Text("People")
@@ -175,18 +181,16 @@ struct AssetInfoInspectorView: View {
                             .foregroundStyle(.secondary)
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 10) {
-                                ForEach(faces) { face in
+                                ForEach(people) { person in
                                     VStack(spacing: 4) {
-                                        if let person = face.person {
-                                            PersonThumbnailCircle(
-                                                personId: person.id,
-                                                imageCache: appState.imageCache,
-                                                size: 40
-                                            )
-                                            Text(person.name.isEmpty ? "Unknown" : person.name)
-                                                .font(.caption2)
-                                                .lineLimit(1)
-                                        }
+                                        PersonThumbnailCircle(
+                                            personId: person.id,
+                                            imageCache: appState.imageCache,
+                                            size: 40
+                                        )
+                                        Text(person.name.isEmpty ? "Unknown" : person.name)
+                                            .font(.caption2)
+                                            .lineLimit(1)
                                     }
                                     .frame(width: 52)
                                 }
@@ -213,14 +217,20 @@ struct AssetInfoInspectorView: View {
             }
             .padding(16)
         }
-        .frame(width: 300)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08))
-        )
         .task(id: asset.id) {
-            await loadDetails()
+            showKnownDetails()
+            // While flipping through photos, only the one the person stops at is asked for
+            if hasOpened {
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled else { return }
+            }
+            hasOpened = true
+            let id = asset.id
+            await appState.loadAndFollow(showsUnseen: true) { changes in
+                changes.updated.contains(id) || changes.assets[id] != nil || changes.hasDetails || changes.hasPeople
+            } load: { isQuiet in
+                try await loadDetails(isQuiet: isQuiet)
+            }
         }
     }
 
@@ -254,11 +264,11 @@ struct AssetInfoInspectorView: View {
     }
 
     private struct EditableFields {
-        let description: String
-        let latitudeText: String
-        let longitudeText: String
-        let rating: Int
-        let captureDate: Date
+        var description: String
+        var latitudeText: String
+        var longitudeText: String
+        var rating: Int
+        var captureDate: Date
     }
 
     private var currentFields: EditableFields {
@@ -271,34 +281,56 @@ struct AssetInfoInspectorView: View {
         )
     }
 
-    private func loadDetails() async {
+    /// What the library already has, until the server's answer adds the rest.
+    private func showKnownDetails() {
         isLoading = true
         saveMessage = nil
+        detailedDTO = nil
+        people = []
         descriptionText = asset.description ?? ""
         rating = asset.rating ?? 0
         latitudeText = asset.latitude.map { String(format: "%.6f", $0) } ?? ""
         longitudeText = asset.longitude.map { String(format: "%.6f", $0) } ?? ""
         captureDate = MediaFormatting.parseISODate(asset.localDateTime) ?? Date()
         savedFields = currentFields
+    }
 
-        defer { isLoading = false }
-        async let detailTask = try? appState.apiClient.fetchAsset(id: asset.id)
-        async let facesTask = try? appState.apiClient.fetchFaces(assetId: asset.id)
-        let (dto, loadedFaces) = await (detailTask, facesTask)
-        if let dto {
+    /// Fields the person has changed but not saved stay as they are.
+    private func loadDetails(isQuiet: Bool) async throws {
+        guard !isSaving else { return }
+        let id = asset.id
+        defer { if !Task.isCancelled { isLoading = false } }
+        let dto = try await appState.apiClient.fetchAsset(id: id)
+        // Older servers may leave people out
+        var known = dto.people
+        if known == nil { known = (try? await appState.apiClient.fetchFaces(assetId: id))?.compactMap(\.person) }
+        guard !Task.isCancelled, !isSaving, asset.id == id else { return }
+
+        let saved = savedFields ?? currentFields
+        var latest = saved
+        if let exif = dto.exifInfo {
+            latest.description = exif.description ?? ""
+            latest.rating = exif.rating ?? 0
+            latest.latitudeText = exif.latitude.map { String(format: "%.6f", $0) } ?? ""
+            latest.longitudeText = exif.longitude.map { String(format: "%.6f", $0) } ?? ""
+        }
+        if let date = MediaFormatting.parseISODate(dto.exifInfo?.dateTimeOriginal ?? dto.localDateTime) { latest.captureDate = date }
+        if descriptionText == saved.description { descriptionText = latest.description }
+        if rating == saved.rating { rating = latest.rating }
+        if latitudeText == saved.latitudeText, longitudeText == saved.longitudeText {
+            latitudeText = latest.latitudeText
+            longitudeText = latest.longitudeText
+        }
+        if captureDate == saved.captureDate { captureDate = latest.captureDate }
+        savedFields = latest
+
+        if detailedDTO != dto {
             detailedDTO = dto
-            descriptionText = dto.exifInfo?.description ?? descriptionText
-            if let exif = dto.exifInfo { rating = exif.rating ?? 0 }
-            if let lat = dto.exifInfo?.latitude { latitudeText = String(format: "%.6f", lat) }
-            if let lon = dto.exifInfo?.longitude { longitudeText = String(format: "%.6f", lon) }
-            if let parsed = MediaFormatting.parseISODate(dto.exifInfo?.dateTimeOriginal ?? dto.localDateTime) {
-                captureDate = parsed
-            }
-            savedFields = currentFields
             appState.updateAssetRecordLocally(AssetRecord(from: dto))
         }
-        if let loadedFaces {
-            faces = loadedFaces
+        if let known {
+            var seen = Set<String>()
+            people = known.filter { $0.isHidden != true && seen.insert($0.id).inserted }
         }
     }
 

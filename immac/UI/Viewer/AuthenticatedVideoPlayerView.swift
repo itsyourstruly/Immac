@@ -37,6 +37,8 @@ struct AuthenticatedVideoPlayerView: View {
     @State private var rateObservation: NSKeyValueObservation?
     @State private var endObserver: NSObjectProtocol?
     @State private var timeObserver: Any?
+    /// False once the video is off screen, when no player may be made for it anymore.
+    @State private var isShown = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -90,9 +92,11 @@ struct AuthenticatedVideoPlayerView: View {
             }
         }
         .task(id: asset.id) {
+            isShown = true
             await preparePlayer(fallbackToOriginal: false)
         }
         .onDisappear {
+            isShown = false
             tearDownPlayer()
         }
         .onChange(of: editor != nil) { _, isEditing in
@@ -168,6 +172,7 @@ struct AuthenticatedVideoPlayerView: View {
     private func revealControlsTemporarily() {
         if !controlsVisible {
             controlsVisible = true
+            if !isScrubbing, let seconds = player?.currentTime().seconds, seconds.isFinite { currentTime = max(seconds, 0) }
         }
         scheduleControlsAutoHide()
     }
@@ -214,7 +219,7 @@ struct AuthenticatedVideoPlayerView: View {
             return
         }
 
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, isShown else { return }
         let urlAsset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: urlAsset)
         let newPlayer = AVPlayer(playerItem: item)
@@ -224,7 +229,8 @@ struct AuthenticatedVideoPlayerView: View {
         let interval = CMTime(seconds: 0.05, preferredTimescale: 600)
         timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak newPlayer] time in
             Task { @MainActor in
-                guard !isScrubbing else { return }
+                // Nothing shows the time while the controls are hidden
+                guard !isScrubbing, controlsVisible || !isPlaying || isHoveringControls else { return }
                 let sec = time.seconds
                 if sec.isFinite && sec >= 0 {
                     currentTime = sec
@@ -285,6 +291,7 @@ struct AuthenticatedVideoPlayerView: View {
                         playbackRate = 1.0
                     }
                 case .failed:
+                    guard isShown else { return }
                     if !usedFallback {
                         await preparePlayer(fallbackToOriginal: true)
                     } else {
@@ -316,6 +323,8 @@ struct AuthenticatedVideoPlayerView: View {
             self.timeObserver = nil
         }
         player?.pause()
+        // Otherwise the item and its buffers stay for as long as anything still holds the player
+        player?.replaceCurrentItem(with: nil)
         player = nil
         isPlaying = false
         isReadyToDisplay = false
@@ -448,6 +457,10 @@ struct VideoPlayerLayerRepresentable: NSViewRepresentable {
             nsView.playerLayer.player = player
         }
     }
+
+    static func dismantleNSView(_ nsView: PlayerContainerNSView, coordinator: ()) {
+        nsView.playerLayer.player = nil
+    }
 }
 
 /// Lightweight borderless video layer used for Live Photo press-and-hold motion playback.
@@ -465,6 +478,10 @@ struct AVPlayerLayerRepresentable: NSViewRepresentable {
         if nsView.playerLayer.player !== player {
             nsView.playerLayer.player = player
         }
+    }
+
+    static func dismantleNSView(_ nsView: PlayerContainerNSView, coordinator: ()) {
+        nsView.playerLayer.player = nil
     }
 }
 

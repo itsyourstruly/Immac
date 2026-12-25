@@ -50,17 +50,30 @@ private struct SyncSettingsTab: View {
 
     var body: some View {
         Form {
+            if appState.capabilities.canFollowChanges {
+                Toggle(
+                    "Real-Time Updates",
+                    isOn: Binding(
+                        get: { appState.settings.realtimeWebSocketEnabled },
+                        set: {
+                            appState.settings.realtimeWebSocketEnabled = $0
+                            appState.onSyncSettingsChanged?()
+                        }
+                    )
+                )
+                Text("Immich tells this Mac when something changes, so new photos appear within seconds. It uses very little power, because nothing happens until there is a change.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Toggle(
-                "Real-Time Updates",
+                "Catch Up Automatically",
                 isOn: Binding(
-                    get: { appState.settings.realtimeWebSocketEnabled },
-                    set: {
-                        appState.settings.realtimeWebSocketEnabled = $0
-                        appState.onSyncSettingsChanged?()
-                    }
+                    get: { appState.settings.catchUpAutomatically },
+                    set: { appState.settings.catchUpAutomatically = $0 }
                 )
             )
-            Text("Immich tells this Mac when something changes, so new photos appear within seconds. It uses very little power, because nothing happens until there is a change.")
+            Text("Syncs once after your Mac wakes or is unlocked, or when the connection comes back.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -99,7 +112,7 @@ private struct SyncSettingsTab: View {
                 .foregroundStyle(.tertiary)
             }
 
-            Text("A regular check that catches anything real-time updates miss, such as changes made while the connection was down.")
+            Text("A small extra for changes Immich doesn't announce, such as renamed albums. It is rarely needed for anything else.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -200,9 +213,7 @@ private struct UploadSettingsTab: View {
         }
         .formStyle(.grouped)
         .task {
-            if let list = try? await appState.apiClient.fetchAlbums() {
-                appState.albums = list
-            }
+            await appState.loadList(.albums)
         }
     }
 
@@ -237,24 +248,46 @@ private struct BackgroundMenuBarSettingsTab: View {
                     }
                 )
             )
-            Text("When closed, immac stays active in the menu bar and immediately purges its in-memory image cache to minimize idle RAM.")
+            Text("When closed, immac stays active \(appState.settings.showMenuBarIcon ? "in the menu bar " : "")and lets go of its photos and pages to use little memory. Opening it again shows the same page.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
             if appState.settings.runInBackground {
                 Toggle(
-                    "Hide Dock Icon",
+                    "Show Menu Bar Icon",
                     isOn: Binding(
-                        get: { appState.settings.hideDockIcon },
+                        get: { appState.settings.showMenuBarIcon },
                         set: {
-                            appState.settings.hideDockIcon = $0
+                            let isOn = $0
+                            withAnimation { appState.settings.showMenuBarIcon = isOn }
                             appState.onBackgroundModeChanged?()
                         }
                     )
                 )
-                Text("Closing the window leaves only the menu bar icon. The Dock icon returns when you open immac again. With Launch at Login, immac starts in the menu bar without opening its window.")
+                Text("Shows uploads and problems, and takes files you drop on it. Without it, immac keeps syncing and uploading, and shows these only in its window.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                Toggle(
+                    "Hide Dock Icon",
+                    isOn: Binding(
+                        get: { appState.settings.hideDockIcon },
+                        set: {
+                            let isOn = $0
+                            withAnimation { appState.settings.hideDockIcon = isOn }
+                            appState.onBackgroundModeChanged?()
+                        }
+                    )
+                )
+                Text(appState.settings.showMenuBarIcon
+                    ? "Closing the window leaves only the menu bar icon. The Dock icon returns when you open immac again. With Launch at Login, immac starts in the menu bar without opening its window."
+                    : "The Dock icon goes when you close the window, and returns when you open immac again. With Launch at Login, immac starts without opening its window.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if appState.settings.isInvisibleWhenClosed {
+                    Label("immac is invisible while its window is closed. Open it from Applications or Spotlight. To quit it, press Command-Q while the window is open, or choose Quit in the immac menu.", systemImage: "eye.slash")
+                        .font(.caption)
+                }
             }
 
             Toggle("Launch at Login", isOn: $launchAtLogin)
@@ -312,6 +345,7 @@ private struct BackgroundMenuBarSettingsTab: View {
 
             if settings.dropPopupEnabled {
                 let isCustom = settings.dropPopupCustomPosition
+                let hasNoIcon = settings.runInBackground && !settings.showMenuBarIcon
                 Picker("Appears", selection: $settings.dropPopupTrigger) {
                     ForEach(DropPopupTrigger.allCases) { Text($0.label).tag($0) }
                 }
@@ -319,12 +353,14 @@ private struct BackgroundMenuBarSettingsTab: View {
                 case .approaching:
                     // One of the two has to stay on, or the popup would never appear
                     Toggle("Menu Bar Icon", isOn: $settings.dropPopupNearMenuBarIcon)
-                        .disabled(isCustom || settings.dropPopupNearMenuBarIcon && !settings.dropPopupNearEdges)
+                        .disabled(isCustom || hasNoIcon || settings.dropPopupNearMenuBarIcon && !settings.dropPopupNearEdges)
                     Toggle("Screen Edges", isOn: $settings.dropPopupNearEdges)
                         .disabled(isCustom || settings.dropPopupNearEdges && !settings.dropPopupNearMenuBarIcon)
                 case .immediately:
                     Picker("Position", selection: $settings.dropPopupPlacement) {
-                        ForEach(DropPopupPlacement.allCases) { Text($0.label).tag($0) }
+                        ForEach(DropPopupPlacement.allCases) {
+                            Text($0.label).tag($0).selectionDisabled(hasNoIcon && $0 == .menuBarIcon)
+                        }
                     }
                     .disabled(isCustom)
                     if settings.dropPopupPlacement == .cursor {
@@ -333,6 +369,11 @@ private struct BackgroundMenuBarSettingsTab: View {
                         }
                         .disabled(isCustom)
                     }
+                }
+                if hasNoIcon, !isCustom, settings.dropPopupTrigger == .approaching ? settings.dropPopupNearMenuBarIcon : settings.dropPopupPlacement == .menuBarIcon {
+                    Text("The menu bar icon is off, so the popup uses the top of the screen instead.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Toggle("Custom Position", isOn: $settings.dropPopupCustomPosition.animation())
                 if isCustom {
@@ -418,13 +459,13 @@ private struct FolderSettingsTab: View {
             Divider()
 
             Toggle(
-                "Check for new media on app start",
+                "Check for new media on app start and unlock",
                 isOn: Binding(
                     get: { appState.settings.checkWatchedFoldersOnStart },
                     set: { appState.settings.checkWatchedFoldersOnStart = $0 }
                 )
             )
-            Text("Uploads anything added to these folders while immac was closed.")
+            Text("Uploads anything added to these folders while immac was closed or your Mac was asleep or locked.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -508,11 +549,11 @@ private struct AppearanceSettingsTab: View {
                 .foregroundStyle(.secondary)
 
             List {
-                ForEach(settings.sidebarItems) { item in
+                ForEach(shownItems) { item in
                     row(for: item)
                 }
                 .onMove { source, destination in
-                    settings.sidebarItems.move(fromOffsets: source, toOffset: destination)
+                    moveItems(from: source, to: destination)
                 }
             }
             .listStyle(.bordered)
@@ -520,11 +561,11 @@ private struct AppearanceSettingsTab: View {
             Picker(
                 "Default Page",
                 selection: Binding(
-                    get: { settings.resolvedDefaultPage },
+                    get: { appState.firstPage },
                     set: { settings.defaultPage = $0 }
                 )
             ) {
-                ForEach(settings.enabledPages) { page in
+                ForEach(settings.enabledPages.filter(appState.isAvailable)) { page in
                     Label(page.title, systemImage: page.systemImage).tag(page)
                 }
             }
@@ -556,7 +597,7 @@ private struct AppearanceSettingsTab: View {
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 // The sidebar always needs at least one page
-                .disabled(item.isEnabled && settings.enabledPages.count == 1)
+                .disabled(item.isEnabled && settings.enabledPages.filter(appState.isAvailable).count == 1)
             } else {
                 Text(item.group?.title ?? "")
                     .font(.caption.weight(.semibold))
@@ -567,11 +608,25 @@ private struct AppearanceSettingsTab: View {
         .padding(.vertical, 2)
     }
 
+    /// Without the pages this sign-in can't open.
+    private var shownItems: [SidebarItem] {
+        settings.sidebarItems.filter { $0.section.map(appState.isAvailable) ?? true }
+    }
+
+    /// Pages that aren't shown keep their place.
+    private func moveItems(from source: IndexSet, to destination: Int) {
+        var shown = shownItems
+        shown.move(fromOffsets: source, toOffset: destination)
+        let ids = Set(shown.map(\.id))
+        var next = shown.makeIterator()
+        settings.sidebarItems = settings.sidebarItems.map { ids.contains($0.id) ? next.next() ?? $0 : $0 }
+    }
+
     private func setEnabled(_ enabled: Bool, page: SidebarSection) {
         guard let index = settings.sidebarItems.firstIndex(where: { $0.section == page }) else { return }
         settings.sidebarItems[index].isEnabled = enabled
         if !enabled && appState.selectedSection == page {
-            appState.selectedSection = settings.resolvedDefaultPage
+            appState.selectedSection = appState.firstPage
         }
     }
 }
@@ -665,5 +720,6 @@ private struct AccountSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .task { await appState.loadServerVersion() }
     }
 }

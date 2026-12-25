@@ -12,6 +12,10 @@ struct ServerAboutDTO: Codable, Sendable, Equatable {
     let licensed: Bool?
 }
 
+struct ServerFeaturesDTO: Codable, Sendable {
+    let trash: Bool
+}
+
 struct LoginRequest: Codable, Sendable {
     let email: String
     let password: String
@@ -80,6 +84,10 @@ struct APIKeyCapabilities: Sendable, Equatable {
     var canCreateAlbums: Bool { can("album.create") }
     var canDownload: Bool { can("asset.download") }
     var canSync: Bool { can("sync.stream") }
+    var canAddToAlbums: Bool { canReadAlbums && can("albumAsset.create") }
+    var canTag: Bool { can("tag.read") && can("tag.asset") }
+    /// Immich reports changes as they happen only to sign-ins that may do everything.
+    var canFollowChanges: Bool { !isRestricted || permissions.contains("all") }
 }
 
 struct ServerStorageDTO: Codable, Sendable, Equatable {
@@ -100,6 +108,12 @@ struct StorageSummary: Codable, Sendable, Equatable {
     let isQuotaBased: Bool
     let usedText: String
     let totalText: String
+
+    /// `nil` for an account without a limit of its own.
+    static func quota(of user: UserResponseDTO?) -> StorageSummary? {
+        guard let used = user?.quotaUsageInBytes, let total = user?.quotaSizeInBytes, total > 0 else { return nil }
+        return fromQuota(used: used, total: total)
+    }
 
     static func fromQuota(used: Int64, total: Int64) -> StorageSummary {
         let clampedTotal = max(total, 1)
@@ -755,7 +769,7 @@ struct SyncStreamRequest: Codable, Sendable {
     /// Accepted by Immich v3 and v4. One unknown type makes the server reject the whole request.
     static let modernTypes: [String] = [
         "AssetsV2", "AssetExifsV1",
-        "AlbumsV2", "AlbumToAssetsV1",
+        "AlbumsV2", "AlbumToAssetsV1", "AlbumAssetsV2",
         "PeopleV1", "MemoriesV1", "MemoryToAssetsV1",
         "PartnersV1", "StacksV1"
     ]
@@ -763,7 +777,7 @@ struct SyncStreamRequest: Codable, Sendable {
     /// Accepted by Immich v2.
     static let legacyTypes: [String] = [
         "AssetsV1", "AssetExifsV1",
-        "AlbumsV1", "AlbumToAssetsV1",
+        "AlbumsV1", "AlbumToAssetsV1", "AlbumAssetsV1",
         "PeopleV1", "MemoriesV1", "MemoryToAssetsV1",
         "PartnersV1", "StacksV1"
     ]
@@ -1253,6 +1267,11 @@ struct AlbumDTO: Codable, Sendable, Equatable, Identifiable {
     let isActivityEnabled: Bool?
     let assetCount: Int?
     let albumUsers: [AlbumUserDTO]?
+    /// When one of its photos last changed.
+    var lastModifiedAssetTimestamp: String?
+
+    /// Whether other people can add or remove photos, or trash theirs.
+    var isSharedWithPeople: Bool { shared ?? ((albumUsers?.count ?? 0) > 1) }
 
     /// "owner", "editor" or "viewer". Immich v2 names the owner in `ownerId`; v3+ lists them in `albumUsers`.
     func role(for userId: String?) -> String? {
@@ -1492,6 +1511,7 @@ struct DownloadArchiveInfo: Codable, Sendable {
 
 struct DownloadArchiveRequest: Codable, Sendable {
     let assetIds: [String]
+    let edited: Bool
 }
 
 struct ActivityDTO: Codable, Sendable, Identifiable {
@@ -1611,6 +1631,12 @@ enum MediaFormatting {
         return "0000-00"
     }
 
+    /// Every month of the library gets its title again after each change, which a date formatter is slow for.
+    private static let monthNames = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December"
+    ]
+
     static func monthDisplayTitle(from monthKey: String) -> String {
         guard monthKey != "0000-00", monthKey.count == 7 else { return "Undated" }
         let parts = monthKey.split(separator: "-")
@@ -1618,16 +1644,6 @@ enum MediaFormatting {
               (1...12).contains(month) else {
             return monthKey
         }
-        var comps = DateComponents()
-        comps.year = year
-        comps.month = month
-        comps.day = 15
-        comps.timeZone = TimeZone(secondsFromGMT: 0)
-        guard let date = Calendar(identifier: .gregorian).date(from: comps) else { return monthKey }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "MMMM yyyy"
-        return formatter.string(from: date)
+        return "\(monthNames[month - 1]) \(year)"
     }
 }

@@ -8,7 +8,7 @@ struct TrashSectionView: View {
     @State private var totalHeight: CGFloat = 1
     @State private var viewportHeight: CGFloat = 1
     @State private var isScrolling = false
-    @State private var layout: JustifiedGridLayoutResult = .empty
+    @State private var monthMarkers: [LayoutMonthMarker] = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -73,11 +73,11 @@ struct TrashSectionView: View {
                         onScrollChanged: { y, total, vp, scrolling in
                             scrollY = y; totalHeight = total; viewportHeight = vp; isScrolling = scrolling
                         },
-                        onLayoutUpdated: { layout = $0; totalHeight = $0.totalHeight }
+                        onLayoutUpdated: { monthMarkers = $0.monthMarkers; totalHeight = $0.totalHeight }
                     )
 
                     DateScrollbarOverlay(
-                        monthMarkers: layout.monthMarkers,
+                        monthMarkers: monthMarkers,
                         totalHeight: totalHeight,
                         viewportHeight: viewportHeight,
                         currentScrollY: $scrollY,

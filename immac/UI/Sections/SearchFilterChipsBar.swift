@@ -3,9 +3,6 @@ import SwiftUI
 struct SearchFilterChipsBar: View {
     @Bindable var appState: AppState
     @State private var showDatePopover: Bool = false
-    @State private var editingEndDate: Bool = false
-    @State private var draftStartDate: Date = Calendar.current.date(byAdding: .month, value: -1, to: Date()) ?? Date()
-    @State private var draftEndDate: Date = Date()
 
     var body: some View {
         HStack(spacing: 8) {
@@ -94,8 +91,6 @@ struct SearchFilterChipsBar: View {
 
             // Native macOS Graphical Calendar Dropdown Popover (outside ScrollView so popover always anchors reliably!)
             Button {
-                draftStartDate = appState.searchDateAfter ?? Calendar.current.date(byAdding: .month, value: -1, to: Date()) ?? Date()
-                draftEndDate = appState.searchDateBefore ?? Date()
                 showDatePopover.toggle()
             } label: {
                 Label(dateLabel, systemImage: "calendar")
@@ -105,58 +100,13 @@ struct SearchFilterChipsBar: View {
             .tint((appState.searchDateAfter != nil || appState.searchDateBefore != nil) ? .accentColor : nil)
             .controlSize(.small)
             .popover(isPresented: $showDatePopover, arrowEdge: .bottom) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Picker("Boundary", selection: $editingEndDate) {
-                        Text("From: \(draftStartDate.formatted(date: .abbreviated, time: .omitted))").tag(false)
-                        Text("To: \(draftEndDate.formatted(date: .abbreviated, time: .omitted))").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-
-                    if editingEndDate {
-                        DatePicker(
-                            "End Date",
-                            selection: $draftEndDate,
-                            displayedComponents: .date
-                        )
-                        .datePickerStyle(.graphical)
-                        .labelsHidden()
-                    } else {
-                        DatePicker(
-                            "Start Date",
-                            selection: $draftStartDate,
-                            displayedComponents: .date
-                        )
-                        .datePickerStyle(.graphical)
-                        .labelsHidden()
-                    }
-
-                    Divider()
-
-                    HStack {
-                        Button("Clear") {
-                            appState.searchDateAfter = nil
-                            appState.searchDateBefore = nil
-                            showDatePopover = false
-                            Task { await appState.performSearch() }
-                        }
-                        .buttonStyle(.bordered)
-
-                        Spacer()
-
-                        Button("Apply") {
-                            let start = min(draftStartDate, draftEndDate)
-                            let end = max(draftStartDate, draftEndDate)
-                            appState.searchDateAfter = Calendar.current.startOfDay(for: start)
-                            appState.searchDateBefore = Calendar.current.date(bySettingHour: 23, minute: 59, second: 59, of: end) ?? end
-                            showDatePopover = false
-                            Task { await appState.performSearch() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
+                DateRangePicker(
+                    draft: DateRangeDraft(from: appState.searchDateAfter, to: appState.searchDateBefore), oldestYear: oldestYear
+                ) { range in
+                    (appState.searchDateAfter, appState.searchDateBefore) = range.moments
+                    showDatePopover = false
+                    Task { await appState.performSearch() }
                 }
-                .padding(14)
-                .frame(width: 290)
             }
 
             Spacer(minLength: 0)
@@ -175,6 +125,7 @@ struct SearchFilterChipsBar: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.bar)
         .overlay(alignment: .bottom) { Divider() }
+        .task { appState.refreshShownLists() }
     }
 
     private var activePersonName: String? {
@@ -183,16 +134,23 @@ struct SearchFilterChipsBar: View {
         return person.name.isEmpty ? "Unnamed" : person.name
     }
 
+    /// The year of the oldest photo or video in the library.
+    private var oldestYear: Int {
+        let thisYear = Calendar.current.component(.year, from: Date())
+        let oldest = (appState.timelineAssets + appState.archivedAssets).lazy.map(\.localDateTime).filter { !$0.isEmpty }.min()
+        return min(oldest.flatMap { Int($0.prefix(4)) } ?? thisYear, thisYear)
+    }
+
     private var dateLabel: String {
-        if let after = appState.searchDateAfter, let before = appState.searchDateBefore {
-            return "\(after.formatted(.dateTime.month(.abbreviated).day())) – \(before.formatted(.dateTime.month(.abbreviated).day()))"
+        func text(_ date: Date) -> String {
+            let isThisYear = Calendar.current.isDate(date, equalTo: Date(), toGranularity: .year)
+            return date.formatted(isThisYear ? .dateTime.month(.abbreviated).day() : .dateTime.month(.abbreviated).day().year())
         }
-        if let after = appState.searchDateAfter {
-            return "From \(after.formatted(.dateTime.month(.abbreviated).day()))"
+        return switch (appState.searchDateAfter, appState.searchDateBefore) {
+        case let (after?, before?): "\(text(after)) – \(text(before))"
+        case let (after?, nil): "From \(text(after))"
+        case let (nil, before?): "Until \(text(before))"
+        case (nil, nil): "Date Range"
         }
-        if let before = appState.searchDateBefore {
-            return "Until \(before.formatted(.dateTime.month(.abbreviated).day()))"
-        }
-        return "Date Range"
     }
 }

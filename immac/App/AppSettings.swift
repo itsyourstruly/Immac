@@ -90,7 +90,7 @@ struct DropPopupPosition: Codable, Equatable, Sendable {
 struct WatchedFolder: Codable, Identifiable, Equatable, Sendable {
     let id: UUID
     var path: String
-    let bookmark: Data
+    var bookmark: Data
 }
 
 /// An expandable group in the sidebar.
@@ -202,6 +202,10 @@ final class AppSettings {
     }
 
     /// 0 = Off (Manual & Push only), up to 120 minutes.
+    /// Syncs once after the Mac wakes or is unlocked, or when the connection comes back.
+    var catchUpAutomatically: Bool {
+        didSet { defaults.set(catchUpAutomatically, forKey: Keys.catchUpAutomatically) }
+    }
     var backgroundSyncMinutes: Double {
         didSet { defaults.set(backgroundSyncMinutes, forKey: Keys.backgroundSyncMinutes) }
     }
@@ -214,13 +218,23 @@ final class AppSettings {
         didSet { defaults.set(runInBackground, forKey: Keys.runInBackground) }
     }
 
+    /// Only applies when running in the background, as there is no menu bar icon otherwise.
+    var showMenuBarIcon: Bool {
+        didSet { defaults.set(showMenuBarIcon, forKey: Keys.showMenuBarIcon) }
+    }
+
+    var isMenuBarIconShown: Bool { runInBackground && showMenuBarIcon }
+
+    /// Whether nothing at all shows that the app is running while its window is closed.
+    var isInvisibleWhenClosed: Bool { runInBackground && hideDockIcon && !showMenuBarIcon }
+
     /// Hides the Dock icon while no window is open, and keeps the window closed when launched at login.
     /// Only applies when running in the background.
     var hideDockIcon: Bool {
         didSet { defaults.set(hideDockIcon, forKey: Keys.hideDockIcon) }
     }
 
-    /// Whether a launch by Launch at Login leaves only the menu bar icon.
+    /// Whether a launch by Launch at Login opens no window, and shows no Dock icon.
     var opensInMenuBarAtLogin: Bool { runInBackground && hideDockIcon }
 
     /// Shows a small drop target while media is dragged anywhere on the Mac.
@@ -264,6 +278,11 @@ final class AppSettings {
     /// Shown at launch until the server answers.
     var lastStorageSummary: StorageSummary? {
         didSet { defaults.set(lastStorageSummary.flatMap { try? JSONEncoder().encode($0) }, forKey: Keys.lastStorageSummary) }
+    }
+
+    /// Shown until the server was asked again.
+    var lastServerVersion: String? {
+        didSet { defaults.set(lastServerVersion, forKey: Keys.lastServerVersion) }
     }
 
     var maxDiskCacheGB: Double {
@@ -344,9 +363,11 @@ final class AppSettings {
         static let showVideosInLibrary = "pref.showVideosInLibrary"
         static let matchAspectRatio = "pref.matchAspectRatio"
         static let realtimeWebSocketEnabled = "pref.realtimeWebSocketEnabled"
+        static let catchUpAutomatically = "pref.catchUpAutomatically"
         static let backgroundSyncMinutes = "pref.backgroundSyncMinutes"
         static let pauseOnLowPowerOrConstrained = "pref.pauseOnLowPowerOrConstrained"
         static let runInBackground = "pref.runInBackground"
+        static let showMenuBarIcon = "pref.showMenuBarIcon"
         static let hideDockIcon = "pref.hideDockIcon"
         static let dropPopupEnabled = "pref.dropPopupEnabled"
         static let dropPopupTrigger = "pref.dropPopupTrigger"
@@ -358,6 +379,7 @@ final class AppSettings {
         static let dropPopupPosition = "pref.dropPopupPosition"
         static let dropPopupShowsProgress = "pref.dropPopupShowsProgress"
         static let lastStorageSummary = "pref.lastStorageSummary"
+        static let lastServerVersion = "pref.lastServerVersion"
         static let maxDiskCacheGB = "pref.maxDiskCacheGB"
         static let watchedFolderBookmark = "pref.watchedFolderBookmark"
         static let watchedFolderDisplayPath = "pref.watchedFolderDisplayPath"
@@ -384,9 +406,11 @@ final class AppSettings {
         self.showVideosInLibrary = defaults.object(forKey: Keys.showVideosInLibrary) as? Bool ?? true
         self.matchAspectRatio = defaults.object(forKey: Keys.matchAspectRatio) as? Bool ?? true
         self.realtimeWebSocketEnabled = defaults.object(forKey: Keys.realtimeWebSocketEnabled) as? Bool ?? true
+        self.catchUpAutomatically = defaults.object(forKey: Keys.catchUpAutomatically) as? Bool ?? true
         self.backgroundSyncMinutes = defaults.object(forKey: Keys.backgroundSyncMinutes) as? Double ?? 15
         self.pauseOnLowPowerOrConstrained = defaults.object(forKey: Keys.pauseOnLowPowerOrConstrained) as? Bool ?? true
         self.runInBackground = defaults.object(forKey: Keys.runInBackground) as? Bool ?? false
+        self.showMenuBarIcon = defaults.object(forKey: Keys.showMenuBarIcon) as? Bool ?? true
         self.hideDockIcon = defaults.object(forKey: Keys.hideDockIcon) as? Bool ?? false
         self.dropPopupEnabled = defaults.object(forKey: Keys.dropPopupEnabled) as? Bool ?? false
         self.dropPopupTrigger = defaults.string(forKey: Keys.dropPopupTrigger).flatMap(DropPopupTrigger.init) ?? .approaching
@@ -402,6 +426,7 @@ final class AppSettings {
         self.lastStorageSummary = defaults.data(forKey: Keys.lastStorageSummary).flatMap {
             try? JSONDecoder().decode(StorageSummary.self, from: $0)
         }
+        self.lastServerVersion = defaults.string(forKey: Keys.lastServerVersion)
         let savedCacheGB = defaults.double(forKey: Keys.maxDiskCacheGB)
         self.maxDiskCacheGB = savedCacheGB > 0 ? min(max(savedCacheGB, 1), 10) : 3
         let store = defaults

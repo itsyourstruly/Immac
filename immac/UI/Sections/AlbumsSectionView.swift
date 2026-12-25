@@ -10,6 +10,11 @@ struct AlbumsSectionView: View {
 
     private let columns = [GridItem(.adaptive(minimum: 190, maximum: 260), spacing: 18)]
 
+    init(appState: AppState) {
+        self.appState = appState
+        _selectedAlbum = State(initialValue: appState.remembered(\.album) ?? nil)
+    }
+
     var body: some View {
         Group {
             if let album = selectedAlbum {
@@ -59,8 +64,13 @@ struct AlbumsSectionView: View {
                 }
             }
         }
+        .onChange(of: selectedAlbum, initial: true) { appState.pageMemory.album = selectedAlbum }
+        .onChange(of: appState.albums) { _, albums in
+            guard let album = selectedAlbum, let latest = albums.first(where: { $0.id == album.id }) else { return }
+            selectedAlbum = latest
+        }
         .task(id: appState.albumContentsRevision) {
-            await reloadAlbums()
+            await appState.openList(.albums)
         }
         .sheet(isPresented: $showCreateSheet) {
             AlbumEditorSheet(
@@ -69,12 +79,15 @@ struct AlbumsSectionView: View {
                 description: $newAlbumDesc,
                 onSave: {
                     Task {
-                        if let created = try? await appState.apiClient.createAlbum(
-                            CreateAlbumRequest(albumName: newAlbumName, description: newAlbumDesc.isEmpty ? nil : newAlbumDesc)
-                        ) {
+                        do {
+                            let created = try await appState.apiClient.createAlbum(
+                                CreateAlbumRequest(albumName: newAlbumName, description: newAlbumDesc.isEmpty ? nil : newAlbumDesc)
+                            )
                             appState.albums.insert(created, at: 0)
                             showCreateSheet = false
                             appState.showToast("Created \"\(created.albumName)\"")
+                        } catch {
+                            appState.showToast("Couldn't create \"\(newAlbumName)\": \(error.localizedDescription)")
                         }
                     }
                 },
@@ -84,9 +97,7 @@ struct AlbumsSectionView: View {
     }
 
     private func reloadAlbums() async {
-        if let list = try? await appState.apiClient.fetchAlbums() {
-            appState.albums = list
-        }
+        await appState.loadList(.albums)
     }
 }
 
@@ -98,12 +109,24 @@ struct AlbumDetailView: View {
     let onBack: () -> Void
     let onChanged: () async -> Void
 
+    /// Tells whether an album's photos are still the ones that were loaded.
+    private struct LoadedState: Equatable {
+        var count: Int?, updatedAt, lastChange: String?
+
+        init(_ album: AlbumDTO) {
+            (count, updatedAt, lastChange) = (album.assetCount, album.updatedAt, album.lastModifiedAssetTimestamp)
+        }
+    }
+
     private let isOwner: Bool
     private let canEdit: Bool
 
+    /// Changes when the album is renamed on another device.
+    private let latest: AlbumDTO
     @State private var album: AlbumDTO
     @State private var loadedAssets: [AssetRecord] = []
     private var albumAssets: [AssetRecord] { appState.current(loadedAssets) }
+    @State private var loadedState: LoadedState?
     @State private var isLoadingAssets = true
     @State private var showEditSheet = false
     @State private var editName = ""
@@ -113,7 +136,7 @@ struct AlbumDetailView: View {
     @State private var totalHeight: CGFloat = 1
     @State private var viewportHeight: CGFloat = 1
     @State private var isScrolling = false
-    @State private var layout: JustifiedGridLayoutResult = .empty
+    @State private var monthMarkers: [LayoutMonthMarker] = []
 
     init(
         appState: AppState,
@@ -129,6 +152,7 @@ struct AlbumDetailView: View {
         let role = album.role(for: appState.currentUser?.id ?? appState.credentials?.userId)
         self.isOwner = role == "owner"
         self.canEdit = role == "owner" || role == "editor"
+        self.latest = album
         self._album = State(initialValue: album)
     }
 
@@ -222,18 +246,18 @@ struct AlbumDetailView: View {
                         onCopyAssets: { SharingHelper.copyAssetsToPasteboard($0, apiClient: appState.apiClient, appState: appState) },
                         onShareAssets: { assets, anchor in SharingHelper.shareAssets(assets, anchorView: anchor, apiClient: appState.apiClient, appState: appState) },
                         onDownloadOriginal: { asset in Task { await appState.downloadOriginalWithSavePanel(asset: asset) } },
-                        onAddToAlbum: { _ in appState.showAddToAlbumSheet = true },
-                        onTagAssets: { _ in appState.showTagSheet = true },
+                        onAddToAlbum: { appState.pickAlbums(for: $0) },
+                        onTagAssets: { appState.pickTags(for: $0) },
                         onScrollChanged: { y, total, vp, scrolling in
                             scrollY = y; totalHeight = total; viewportHeight = vp; isScrolling = scrolling
                         },
-                        onLayoutUpdated: { layout = $0; totalHeight = $0.totalHeight },
+                        onLayoutUpdated: { monthMarkers = $0.monthMarkers; totalHeight = $0.totalHeight },
                         dragExportProvider: { SharingHelper.makeFilePromiseProvider(for: $0, appState: appState) },
                         onSetAlbumCover: canEdit ? { id in Task { await setCover(assetId: id) } } : nil,
                         onMoveTo: appState.moveHandler
                     )
                     DateScrollbarOverlay(
-                        monthMarkers: layout.monthMarkers,
+                        monthMarkers: monthMarkers,
                         totalHeight: totalHeight,
                         viewportHeight: viewportHeight,
                         currentScrollY: $scrollY,
@@ -244,12 +268,17 @@ struct AlbumDetailView: View {
             }
         }
         .task {
-            await appState.loadAndFollow { changes in
-                changes.albums.contains(album.id) || !changes.restored.isEmpty
+            await appState.loadAndFollow(showsOthers: album.isSharedWithPeople) { changes in
+                changes.albums.contains(album.id) || !changes.restored.isEmpty || !changes.othersUpdated.isEmpty
                     || loadedAssets.contains { changes.updated.contains($0.id) }
             } load: { isQuiet in
                 try await loadAssets(isQuiet: isQuiet)
             }
+        }
+        .onChange(of: latest) { album = latest }
+        .onChange(of: appState.albums) { old, new in
+            // Deleted in the "Add to Album" sheet or on another device
+            if old.contains(where: { $0.id == album.id }), !new.contains(where: { $0.id == album.id }) { onBack() }
         }
         .sheet(isPresented: $showEditSheet) {
             AlbumEditorSheet(
@@ -260,27 +289,27 @@ struct AlbumDetailView: View {
                 onCancel: { showEditSheet = false }
             )
         }
-        .confirmationDialog(
-            "Delete \"\(album.albumName)\"?",
-            isPresented: $confirmDelete,
-            titleVisibility: .visible
-        ) {
-            Button("Delete Album", role: .destructive) {
-                Task { await deleteAlbum() }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("The photos and videos in it stay in your library.")
-        }
+        .modifier(AlbumDeletePrompt(
+            appState: appState, isPresented: $confirmDelete, album: album, offersContents: hasContentsToDelete
+        ) { _, contents in
+            Task { await deleteAlbum(movingToTrash: contents) }
+        })
     }
 
     private func loadAssets(isQuiet: Bool) async throws {
         defer { isLoadingAssets = false }
         do {
+            // Without the sync stream, one small request tells whether there is anything to load
+            var state: LoadedState?
+            if isQuiet, album.isSharedWithPeople, !appState.syncsEverything {
+                state = LoadedState(try await appState.apiClient.fetchAlbum(id: album.id))
+                guard state != loadedState ?? LoadedState(album) else { return }
+            }
             // Immich v3: fetches album assets via timeline buckets without isArchived/isTrashed
             let dtos = try await appState.apiClient.fetchAlbumAssets(albumId: album.id)
             let assets = dtos.map { AssetRecord(from: $0) }.sorted { $0.localDateTime > $1.localDateTime }
             if assets != loadedAssets { loadedAssets = assets }
+            if let state { loadedState = state }
         } catch {
             if !isQuiet, !Task.isCancelled { appState.showToast("Couldn't open album: \(error.localizedDescription)") }
             throw error
@@ -314,16 +343,14 @@ struct AlbumDetailView: View {
         }
     }
 
-    private func deleteAlbum() async {
-        do {
-            try await appState.apiClient.deleteAlbum(id: album.id)
-            appState.selectedAssetIds.removeAll()
-            appState.showToast("Deleted album")
-            await onChanged()
-            onBack()
-        } catch {
-            appState.showToast("Delete failed: \(error.localizedDescription)")
-        }
+    private var hasContentsToDelete: Bool {
+        appState.capabilities.canDelete && (isLoadingAssets ? (album.assetCount ?? 0) > 0 : !albumAssets.isEmpty)
+    }
+
+    private func deleteAlbum(movingToTrash contents: [String]) async {
+        guard await appState.deleteAlbum(id: album.id, movingToTrash: contents) else { return }
+        await onChanged()
+        onBack()
     }
 
     private func removeSelected() async {
@@ -409,74 +436,5 @@ private struct AlbumEditorSheet: View {
         }
         .padding(20)
         .frame(width: 360)
-    }
-}
-
-struct AddToAlbumPickerSheet: View {
-    @Bindable var appState: AppState
-    let assetIds: [String]
-    @Environment(\.dismiss) private var dismiss
-    @State private var newName = ""
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Add \(assetIds.count) item(s) to Album")
-                .font(.headline)
-
-            HStack {
-                TextField("New album name…", text: $newName)
-                    .textFieldStyle(.roundedBorder)
-                Button("Create & Add") {
-                    Task {
-                        if let created = try? await appState.apiClient.createAlbum(
-                            CreateAlbumRequest(albumName: newName, assetIds: assetIds)
-                        ) {
-                            appState.albums.insert(created, at: 0)
-                            appState.showToast("Added to \"\(created.albumName)\"")
-                            dismiss()
-                        }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
-
-            Divider()
-
-            List(appState.albums) { album in
-                Button {
-                    Task {
-                        _ = try? await appState.apiClient.addAssetsToAlbum(albumId: album.id, assetIds: assetIds)
-                        appState.albumContentsChanged()
-                        appState.showToast("Added to \"\(album.albumName)\"")
-                        dismiss()
-                    }
-                } label: {
-                    HStack {
-                        Image(systemName: "rectangle.stack")
-                        Text(album.albumName)
-                        Spacer()
-                        Text("\(album.assetCount ?? 0)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .buttonStyle(.plain)
-            }
-            .frame(height: 240)
-
-            HStack {
-                Spacer()
-                Button("Close") { dismiss() }
-                    .buttonStyle(.bordered)
-            }
-        }
-        .padding(20)
-        .frame(width: 400)
-        .task {
-            if appState.albums.isEmpty, let list = try? await appState.apiClient.fetchAlbums() {
-                appState.albums = list
-            }
-        }
     }
 }

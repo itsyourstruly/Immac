@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Editing tools for the open photo, in the place of the info panel.
+/// Editing tools for the open photo, in the sidebar on the right.
 struct PhotoEditSidebar: View {
     @Bindable var session: PhotoEditSession
     @Bindable var appState: AppState
@@ -18,6 +18,16 @@ struct PhotoEditSidebar: View {
             HStack(spacing: 12) {
                 Text("Edit")
                     .font(.headline)
+                if !session.asset.isVideo {
+                    Button { toggleMarkup() } label: {
+                        Image(systemName: session.isMarkingUp ? "pencil.tip.crop.circle.fill" : "pencil.tip.crop.circle")
+                            .foregroundStyle(session.isMarkingUp ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                    }
+                    .help("Markup")
+                    .accessibilityLabel("Markup")
+                    .accessibilityAddTraits(session.isMarkingUp ? .isSelected : [])
+                    .disabled(!session.isReady || session.isSaving)
+                }
                 Spacer()
                 Button { session.undo() } label: { Image(systemName: "arrow.uturn.backward") }
                     .help("Undo (⌘Z)")
@@ -58,13 +68,7 @@ struct PhotoEditSidebar: View {
             footer
         }
         .padding(16)
-        .frame(width: 300)
-        .frame(maxHeight: .infinity)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08))
-        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .confirmationDialog(session.discardQuestion, isPresented: $session.isConfirmingDiscard) {
             Button("Discard Changes", role: .destructive) { appState.discardPhotoEdit() }
             Button("Keep Editing", role: .cancel) {}
@@ -75,7 +79,7 @@ struct PhotoEditSidebar: View {
         VStack(spacing: 12) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    section("Crop", isOpen: $showsCrop) { shapes }
+                    section("Crop", isOpen: cropOpen) { shapes }
                     Divider()
                     section("Rotate and Flip", isOpen: $showsRotate) { rotation }
                     Divider()
@@ -85,6 +89,10 @@ struct PhotoEditSidebar: View {
                         section("Filters", isOpen: $showsFilters) { filters }
                         Divider()
                         section("Adjust", isOpen: $showsAdjust) { adjustments }
+                        Divider()
+                        section("Repair", isOpen: repairOpen) { repair }
+                        Divider()
+                        section("Background", isOpen: $session.isBackgroundOpen) { background }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -140,6 +148,88 @@ struct PhotoEditSidebar: View {
         .help("Hold Shift or Command while dragging to crop both sides")
     }
 
+    /// The crop handles come back with the Crop section.
+    private var cropOpen: Binding<Bool> {
+        Binding { showsCrop } set: { isOpen in
+            showsCrop = isOpen
+            if isOpen {
+                session.setMarkingUp(false)
+                session.setRepairing(false)
+            }
+        }
+    }
+
+    /// Painting starts with opening the section and ends with closing it.
+    private var repairOpen: Binding<Bool> {
+        Binding { session.isRepairing } set: { isOpen in
+            if isOpen { showsCrop = false }
+            session.setRepairing(isOpen)
+        }
+    }
+
+    private var repair: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            slider("Brush Size", value: $session.brushSize, range: PhotoEditSession.brushSizes, resetTo: 24, decimals: 0, isEdit: false)
+                .help("Smaller with [ and larger with ]")
+            note("Paint over a spot or speck to remove it. Zoom in for small ones. It looks for a matching place nearby, or Option-click one yourself.")
+            if session.repairSource != nil {
+                chip("Find the Place Automatically", isOn: false) { session.repairSource = nil }
+            }
+            if let problem = session.repairProblem { note(problem) }
+        }
+    }
+
+    private func toggleMarkup() {
+        if !session.isMarkingUp { withAnimation(.spring(duration: 0.25, bounce: 0)) { showsCrop = false } }
+        session.setMarkingUp(!session.isMarkingUp)
+    }
+
+    @ViewBuilder
+    private var background: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let current = session.edit.background {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 2), spacing: 6) {
+                    chip("Transparent", isOn: current.fill == .transparent) { session.fillBackground(with: .transparent) }
+                    chip("White", isOn: current.fill == .white) { session.fillBackground(with: .white) }
+                    chip("Black", isOn: current.fill == .black) { session.fillBackground(with: .black) }
+                    chip("Blur", isOn: current.fill == .blur) { session.fillBackground(with: .blur) }
+                }
+                ColorPicker("Color", selection: backgroundColor, supportsOpacity: false)
+                    .font(.callout)
+                if session.canPickSubjects { note("Click a subject in the photo to leave it out or bring it back.") }
+                chip("Restore Background", isOn: false) { session.restoreBackground() }
+            } else if session.isFindingSubjects {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Looking for the subject…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(minHeight: 26)
+            } else {
+                chip("Remove Background", isOn: false) { Task { await session.removeBackground() } }
+                if let problem = session.backgroundProblem { note(problem) }
+            }
+        }
+    }
+
+    private var backgroundColor: Binding<Color> {
+        Binding {
+            guard case let .color(color) = session.edit.background?.fill else { return .blue }
+            return Color(.displayP3, red: color.x, green: color.y, blue: color.z)
+        } set: { newValue in
+            guard let color = NSColor(newValue).usingColorSpace(.displayP3) else { return }
+            session.fillBackground(with: .color(SIMD3(color.redComponent, color.greenComponent, color.blueComponent)))
+        }
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     private var rotation: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -147,11 +237,16 @@ struct PhotoEditSidebar: View {
                 iconButton("rotate.right", "Rotate Right") { session.turn(clockwise: true) }
                 iconButton("arrow.left.and.right.righttriangle.left.righttriangle.right", "Flip") { session.flip() }
             }
+            .disabled(!session.canTurn)
+            .help(session.canTurn ? "" : "Photos with marks can be turned on macOS 27 and later")
             angleSlider("Straighten", \.straighten)
             angleSlider("Vertical", \.vertical)
                 .help("Enlarges the top or the bottom")
             angleSlider("Horizontal", \.horizontal)
                 .help("Enlarges the left or the right side")
+            if session.isMarkingUp, session.edit.vertical != 0 || session.edit.horizontal != 0 || (!PhotoMarkup.canMove && session.edit.straighten != 0) {
+                note("The photo is shown without perspective while you draw. Your marks follow it afterwards.")
+            }
         }
     }
 
@@ -280,7 +375,7 @@ struct PhotoEditSidebar: View {
     }
 
     private func slider(
-        _ title: String, value: Binding<Double>, range: ClosedRange<Double>, resetTo start: Double, decimals: Int
+        _ title: String, value: Binding<Double>, range: ClosedRange<Double>, resetTo start: Double, decimals: Int, isEdit: Bool = true
     ) -> some View {
         HStack(spacing: 8) {
             Text(title)
@@ -289,21 +384,21 @@ struct PhotoEditSidebar: View {
                 .frame(width: 72, alignment: .leading)
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2) {
-                    session.beginChange()
+                    if isEdit { session.beginChange() }
                     value.wrappedValue = start
-                    session.endChange()
+                    if isEdit { session.endChange() }
                 }
             Slider(value: value, in: range) { isEditing in
                 if isEditing {
                     sliderPress = NSApp.currentEvent?.locationInWindow ?? .zero
-                    session.beginChange()
+                    if isEdit { session.beginChange() }
                 } else {
                     // A double-click goes back to the default. The slider keeps its clicks to itself, so count them here.
                     if let event = NSApp.currentEvent, event.type == .leftMouseUp, event.clickCount == 2,
                        hypot(event.locationInWindow.x - sliderPress.x, event.locationInWindow.y - sliderPress.y) < 4 {
                         value.wrappedValue = start
                     }
-                    session.endChange()
+                    if isEdit { session.endChange() }
                 }
             }
             .controlSize(.small)

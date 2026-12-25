@@ -472,8 +472,10 @@ final class PhotoGridItem: NSCollectionViewItem {
     private var liveHoverTask: Task<Void, Never>?
     private var livePlayer: AVPlayer?
     private var livePlayerLayer: AVPlayerLayer?
+    private var liveWindowObserver: NSObjectProtocol?
     private var representedAssetId: String?
     private var representedAsset: AssetRecord?
+    private var stack: (count: Int, isExpanded: Bool) = (0, false)
     private weak var apiClient: ImmichAPIClient?
 
     var onStackToggle: ((String) -> Void)?
@@ -509,6 +511,20 @@ final class PhotoGridItem: NSCollectionViewItem {
         isSingleSelectMode = isSingleSelect
         let effectiveSelected = selectedOverride ?? isSelected
         tileView.applySelectionInsideActiveAnimation(selected: effectiveSelected, singleSelectZoom: isSingleSelect)
+    }
+
+    /// The tile shows a blurred placeholder, or nothing, while the thumbnail is loading.
+    private(set) var isShowingPlaceholder = true
+
+    /// The thumbnail of exactly this version of the photo.
+    func thumbnail(of asset: AssetRecord) -> NSImage? {
+        guard !isShowingPlaceholder, representedAsset?.id == asset.id, representedAsset?.thumbhash == asset.thumbhash,
+              let shownImage else { return nil }
+        return NSImage(cgImage: shownImage, size: NSSize(width: shownImage.width, height: shownImage.height))
+    }
+
+    func showUntilLoaded(_ image: NSImage) {
+        if isShowingPlaceholder { setLayerImage(image) }
     }
 
     /// The thumbnail, or its blurred placeholder while that is loading.
@@ -552,6 +568,7 @@ final class PhotoGridItem: NSCollectionViewItem {
         monthKey = nil
         isDimmedInMonth = false
         representedAsset = nil
+        isShowingPlaceholder = true
         tileView.suppressHoverUntilExit = false
         tileView.alphaValue = 1
         CATransaction.begin()
@@ -563,6 +580,10 @@ final class PhotoGridItem: NSCollectionViewItem {
         tileView.livePhotoBadge.isHidden = true
         tileView.stackButton.isHidden = true
         tileView.setSelectedAppearance(false, singleSelectZoom: false, dimmed: false, animated: false)
+    }
+
+    func shows(_ asset: AssetRecord, stackCount: Int, isStackExpanded: Bool) -> Bool {
+        representedAsset.map { PhotoGridCollectionView.Coordinator.looksSame($0, asset) } == true && stack == (stackCount, isStackExpanded)
     }
 
     func cancelPendingWork() {
@@ -577,7 +598,8 @@ final class PhotoGridItem: NSCollectionViewItem {
         isStackExpanded: Bool,
         imageCache: ImageCacheManager,
         apiClient: ImmichAPIClient,
-        targetPixelSize: Int
+        targetPixelSize: Int,
+        showsThumbnailAtOnce: Bool = false
     ) {
         cancelPendingWork()
         self.representedAssetId = asset.id
@@ -585,6 +607,7 @@ final class PhotoGridItem: NSCollectionViewItem {
         self.monthKey = asset.monthKey
         self.representedAsset = asset
         self.apiClient = apiClient
+        stack = (stackCount, isStackExpanded)
 
         // Video duration ONLY in bottom-right corner
         if asset.isVideo {
@@ -627,7 +650,9 @@ final class PhotoGridItem: NSCollectionViewItem {
             variant: .thumbnail,
             thumbhash: asset.thumbhash,
             maxPixelSize: targetPixelSize
-        ) {
+        ) ?? (showsThumbnailAtOnce ? imageCache.diskImage(
+            assetId: asset.id, variant: .thumbnail, thumbhash: asset.thumbhash, maxPixelSize: targetPixelSize, keepsInMemory: true
+        ) : nil) {
             setLayerImage(hit)
             return
         }
@@ -635,6 +660,7 @@ final class PhotoGridItem: NSCollectionViewItem {
         // Instant ThumbHash placeholder while thumbnail loads off main thread
         if let placeholder = ThumbHashDecoder.image(from: asset.thumbhash) {
             setLayerImage(placeholder)
+            isShowingPlaceholder = true
         } else {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -666,6 +692,7 @@ final class PhotoGridItem: NSCollectionViewItem {
         CATransaction.setDisableActions(true)
         tileView.mediaLayer.contents = cg ?? image
         CATransaction.commit()
+        isShowingPlaceholder = false
     }
 
     private func scheduleLivePhotoPlayback() {
@@ -688,6 +715,14 @@ final class PhotoGridItem: NSCollectionViewItem {
             self.tileView.videoPreviewContainer.isHidden = false
             self.livePlayer = player
             self.livePlayerLayer = layer
+            // The pointer isn't followed in a window that is in the background, so nothing else would stop it
+            if let window = self.tileView.window {
+                self.liveWindowObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didResignKeyNotification, object: window, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.stopLivePhotoPlayback() }
+                }
+            }
             player.play()
         }
     }
@@ -695,8 +730,15 @@ final class PhotoGridItem: NSCollectionViewItem {
     private func stopLivePhotoPlayback() {
         liveHoverTask?.cancel()
         liveHoverTask = nil
+        if let liveWindowObserver {
+            NotificationCenter.default.removeObserver(liveWindowObserver)
+            self.liveWindowObserver = nil
+        }
         livePlayer?.pause()
+        // Otherwise it keeps loading the video, and its decoder stays
+        livePlayer?.replaceCurrentItem(with: nil)
         livePlayer = nil
+        livePlayerLayer?.player = nil
         livePlayerLayer?.removeFromSuperlayer()
         livePlayerLayer = nil
         tileView.videoPreviewContainer.isHidden = true
@@ -820,7 +862,12 @@ final class ImmichCollectionView: NSCollectionView {
 
     /// Several photos gather into a small pile under the pointer. The system adds the count.
     override func beginDraggingSession(with items: [NSDraggingItem], event: NSEvent, source: any NSDraggingSource) -> NSDraggingSession {
-        guard items.count > 1 else { return super.beginDraggingSession(with: items, event: event, source: source) }
+        guard items.count > 1 else {
+            let session = super.beginDraggingSession(with: items, event: event, source: source)
+            // Let go, it is back in the grid at once instead of flying there
+            session.animatesToStartingPositionsOnCancelOrFail = false
+            return session
+        }
         SharingHelper.prepareToDragTogether(items)
         let pointer = convert(event.locationInWindow, from: nil)
         func distance(_ index: Int) -> CGFloat {
@@ -927,8 +974,9 @@ final class ImmichCollectionView: NSCollectionView {
         let point = convert(event.locationInWindow, from: nil)
         if let indexPath = indexPathForItem(at: point) {
             if !selectionIndexPaths.contains(indexPath) {
-                deselectAll(nil)
-                selectItems(at: [indexPath], scrollPosition: [])
+                // Selecting it directly wouldn't tell the page, which would then act on nothing
+                onSelectOnly?(indexPath)
+                return contextMenuProvider?([indexPath])
             }
             return contextMenuProvider?(Array(selectionIndexPaths))
         }
@@ -1184,13 +1232,16 @@ struct PhotoGridCollectionView: NSViewRepresentable {
         weak var layout: JustifiedCollectionViewLayout?
 
         private var currentLayout: JustifiedGridLayoutResult = .empty
-        private var lastAssetsSignature: Int = 0
+        /// What the layout was made from.
+        private var shownAssets: [AssetRecord] = []
+        private var isWaitingForWidth = false
+        private var shownStackCounts: [String: Int] = [:]
+        private var shownExpandedStacks: Set<String> = []
         private var lastWidth: CGFloat = 0
         private var lastRowHeight: CGFloat = 0
         private var lastGroupByMonth: Bool = true
         private var lastMatchAspect: Bool = true
         private var lastTargetColumns: Int? = nil
-        private var lastStackSignature: Int = 0
         private var lastSelectedIds: Set<String> = []
         private var hiddenHeroAssetId: String?
         private var isUpdatingSelection = false
@@ -1229,7 +1280,7 @@ struct PhotoGridCollectionView: NSViewRepresentable {
                 object: scrollView,
                 queue: .main
             ) { [weak self] _ in
-                self?.handleWidthResizeSmoothly()
+                MainActor.assumeIsolated { self?.handleWidthResizeSmoothly() }
             }
             scrollView.postsFrameChangedNotifications = true
             observers = [boundsObs, frameObs]
@@ -1246,6 +1297,9 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             bridge.jumpToYProvider = { [weak self] y in
                 self?.jumpToScrollY(y)
             }
+            bridge.scrollYProvider = { [weak self] in
+                self?.scrollView?.contentView.bounds.minY
+            }
             bridge.selectAllProvider = { [weak self] in
                 self?.collectionView?.selectAll(nil)
             }
@@ -1258,9 +1312,19 @@ struct PhotoGridCollectionView: NSViewRepresentable {
                     item.setDimmed(item.assetId.map(bridge.dimmedAssetIds.contains) ?? false, animated: true)
                 }
             }
+            bridge.thumbnailProvider = { [weak self] asset in
+                self?.tile(of: asset.id)?.thumbnail(of: asset)
+            }
+            bridge.stopgapProvider = { [weak self] asset, image in
+                self?.tile(of: asset.id)?.showUntilLoaded(image)
+            }
             bridge.suppressMomentumProvider = { [weak self] in
                 self?.scrollView?.suppressCurrentMomentumTail()
             }
+        }
+
+        private func tile(of assetId: String) -> PhotoGridItem? {
+            currentLayout.assetIndexPaths[assetId].flatMap { collectionView?.item(at: $0) as? PhotoGridItem }
         }
 
         private func setHiddenHeroAsset(_ assetId: String?) {
@@ -1284,15 +1348,15 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             guard width > 40 else { return }
             if abs(width - lastWidth) <= 0.5 { return }
 
-            // If we haven't done an initial data load yet, run full sync once
-            if lastAssetsSignature == 0 && !parent.assets.isEmpty {
+            // What SwiftUI passed while there was no room, or before the first load, isn't in the grid yet
+            if isWaitingForWidth || (shownAssets.isEmpty && !parent.assets.isEmpty) {
                 syncDataIfNeeded()
                 return
             }
 
             lastWidth = width
             let result = JustifiedPhotoLayoutEngine.computeLayout(
-                assets: parent.assets,
+                assets: shownAssets,
                 containerWidth: width,
                 targetRowHeight: parent.targetRowHeight,
                 groupByMonth: parent.groupByMonth,
@@ -1306,6 +1370,7 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             CATransaction.setDisableActions(true)
             layout.layoutResult = result
             collectionView.setFrameSize(layout.collectionViewContentSize)
+            applyInitialScroll()
             CATransaction.commit()
 
             // Debounce SwiftUI overlay metric sync so SwiftUI does not re-render mid-sidebar-animation
@@ -1320,53 +1385,12 @@ struct PhotoGridCollectionView: NSViewRepresentable {
 
         func syncDataIfNeeded() {
             let width = scrollView?.contentSize.width ?? hostView?.bounds.width ?? 0
-            guard width > 40 else { return }
+            isWaitingForWidth = width <= 40
+            guard !isWaitingForWidth else { return }
 
-            // Quick signature check, so SwiftUI updates that change nothing here don't reload the grid
-            var hasher = Hasher()
-            hasher.combine(parent.assets.count)
-            if let first = parent.assets.first {
-                hasher.combine(first.id)
-                hasher.combine(first.type)
-                hasher.combine(first.duration)
-                hasher.combine(first.isFavorite)
-                hasher.combine(first.thumbhash)
-            }
-            if let last = parent.assets.last {
-                hasher.combine(last.id)
-                hasher.combine(last.type)
-                hasher.combine(last.duration)
-                hasher.combine(last.isFavorite)
-            }
-            let step = max(1, parent.assets.count / 32)
-            var idx = 0
-            while idx < parent.assets.count {
-                let a = parent.assets[idx]
-                hasher.combine(a.id)
-                hasher.combine(a.type)
-                hasher.combine(a.duration)
-                hasher.combine(a.isFavorite)
-                hasher.combine(a.thumbhash)
-                hasher.combine(a.width)
-                hasher.combine(a.height)
-                idx += step
-            }
-            // Hearts change one at a time and a photo can take another's place, so the samples above would miss most of that
-            for idx in parent.assets.indices {
-                hasher.combine(parent.assets[idx].id)
-                if parent.assets[idx].isFavorite { hasher.combine(idx) }
-            }
-            let assetsSig = hasher.finalize()
-
-            var stackHasher = Hasher()
-            stackHasher.combine(parent.expandedStackIds.count)
-            for id in parent.expandedStackIds.sorted() { stackHasher.combine(id) }
-            stackHasher.combine(parent.stackCounts)
-            let stackSig = stackHasher.finalize()
-
-            let dataChanged = assetsSig != lastAssetsSignature
-                || parent.groupByMonth != lastGroupByMonth
-                || stackSig != lastStackSignature
+            // SwiftUI also comes here for updates that change nothing in the grid
+            let stacksChanged = parent.expandedStackIds != shownExpandedStacks || parent.stackCounts != shownStackCounts
+            let dataChanged = parent.groupByMonth != lastGroupByMonth || stacksChanged || !Self.looksSame(parent.assets, shownAssets)
             let layoutChanged = abs(width - lastWidth) > 1.5
                 || abs(parent.targetRowHeight - lastRowHeight) > 0.5
                 || parent.matchAspect != lastMatchAspect
@@ -1376,8 +1400,6 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             if dataChanged {
                 recomputeLayout(
                     width: width,
-                    assetsSig: assetsSig,
-                    stackSig: stackSig,
                     reloadCells: true,
                     animated: false
                 )
@@ -1390,8 +1412,6 @@ struct PhotoGridCollectionView: NSViewRepresentable {
                 if wasMulti || isMulti {
                     recomputeLayout(
                         width: width,
-                        assetsSig: assetsSig,
-                        stackSig: stackSig,
                         reloadCells: false,
                         animated: true,
                         syncSelectionIsSingle: !isMulti
@@ -1403,8 +1423,6 @@ struct PhotoGridCollectionView: NSViewRepresentable {
                 let shouldAnimate = (parent.matchAspect != lastMatchAspect) || (parent.targetColumns != lastTargetColumns)
                 recomputeLayout(
                     width: width,
-                    assetsSig: assetsSig,
-                    stackSig: stackSig,
                     reloadCells: false,
                     animated: shouldAnimate
                 )
@@ -1413,15 +1431,14 @@ struct PhotoGridCollectionView: NSViewRepresentable {
 
         private func recomputeLayout(
             width: CGFloat,
-            assetsSig: Int,
-            stackSig: Int,
             reloadCells: Bool,
             animated: Bool,
             syncSelectionIsSingle: Bool? = nil
         ) {
             guard let collectionView, let layout else { return }
-            lastAssetsSignature = assetsSig
-            lastStackSignature = stackSig
+            shownAssets = parent.assets
+            shownStackCounts = parent.stackCounts
+            shownExpandedStacks = parent.expandedStackIds
             lastWidth = width
             lastRowHeight = parent.targetRowHeight
             lastGroupByMonth = parent.groupByMonth
@@ -1438,14 +1455,22 @@ struct PhotoGridCollectionView: NSViewRepresentable {
                 targetColumns: parent.targetColumns,
                 selectedIds: parent.selectedAssetIds
             )
+            let changes = reloadCells ? GridChanges(from: currentLayout, to: result) : nil
+            let anchor = reloadCells && parent.bridge.initialScrollY == nil ? scrollAnchor(staying: result) : nil
             currentLayout = result
             layout.selectedIds = parent.selectedAssetIds
 
             if reloadCells {
-                layout.layoutResult = result
-                collectionView.setFrameSize(layout.collectionViewContentSize)
-                collectionView.reloadData()
-                collectionView.layoutSubtreeIfNeeded()
+                if let changes, collectionView.window != nil, parent.bridge.initialScrollY == nil {
+                    apply(changes, result, anchor: anchor, to: collectionView, layout)
+                } else {
+                    layout.layoutResult = result
+                    collectionView.setFrameSize(layout.collectionViewContentSize)
+                    applyInitialScroll()
+                    if let anchor { restore(anchor, in: result) }
+                    collectionView.reloadData()
+                    collectionView.layoutSubtreeIfNeeded()
+                }
                 syncSelectionFromSwiftUI()
             } else if animated {
                 // Pre-sync each visible item's single-select mode flag BEFORE layoutSubtreeIfNeeded()
@@ -1491,6 +1516,80 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             }
         }
 
+        /// Moves, adds and removes only what is different, so the other tiles keep their pictures and what they are playing.
+        private func apply(_ changes: GridChanges, _ result: JustifiedGridLayoutResult, anchor: ScrollAnchor?, to collectionView: NSCollectionView, _ layout: JustifiedCollectionViewLayout) {
+            NSAnimationContext.beginGrouping()
+            NSAnimationContext.current.duration = 0
+            NSAnimationContext.current.allowsImplicitAnimation = false
+            CATransaction.setDisableActions(true)
+            if changes.isEmpty {
+                layout.layoutResult = result
+                collectionView.setFrameSize(layout.collectionViewContentSize)
+            } else {
+                collectionView.performBatchUpdates {
+                    layout.layoutResult = result
+                    if !changes.removedSections.isEmpty { collectionView.deleteSections(changes.removedSections) }
+                    if !changes.removed.isEmpty { collectionView.deleteItems(at: changes.removed) }
+                    if !changes.addedSections.isEmpty { collectionView.insertSections(changes.addedSections) }
+                    if !changes.added.isEmpty { collectionView.insertItems(at: changes.added) }
+                }
+                collectionView.setFrameSize(layout.collectionViewContentSize)
+            }
+            if let anchor { restore(anchor, in: result) }
+            collectionView.layoutSubtreeIfNeeded()
+            for path in collectionView.indexPathsForVisibleItems() {
+                guard let item = collectionView.item(at: path) as? PhotoGridItem, let asset = result.asset(at: path) else { continue }
+                if !item.shows(asset, stackCount: stackCount(of: asset), isStackExpanded: isExpanded(asset)) { configure(item, at: path) }
+            }
+            for path in collectionView.indexPathsForVisibleSupplementaryElements(ofKind: NSCollectionView.elementKindSectionHeader) {
+                guard let header = collectionView.supplementaryView(forElementKind: NSCollectionView.elementKindSectionHeader, at: path) as? PhotoGridHeaderView,
+                      result.sections.indices.contains(path.section) else { continue }
+                header.configure(title: result.sections[path.section].title, count: result.sections[path.section].items.count)
+            }
+            NSAnimationContext.endGrouping()
+        }
+
+        private struct ScrollAnchor {
+            let id: String
+            /// From the photo's top to the top of what is visible.
+            let offset: CGFloat
+        }
+
+        /// The first photo in view that keeps its place in time, so what comes or goes above it doesn't move what is being
+        /// looked at. None at the very top, where new photos should show up.
+        private func scrollAnchor(staying result: JustifiedGridLayoutResult) -> ScrollAnchor? {
+            guard let collectionView, let y = scrollView?.contentView.bounds.minY, y > 1 else { return nil }
+            return collectionView.indexPathsForVisibleItems().compactMap { path -> (id: String, frame: CGRect)? in
+                guard let old = currentLayout.asset(at: path), let frame = currentLayout.frame(for: path), frame.maxY > y,
+                      let new = result.assetIndexPaths[old.id].flatMap(result.asset), new.localDateTime == old.localDateTime else { return nil }
+                return (old.id, frame)
+            }
+            .min { ($0.frame.minY, $0.frame.minX) < ($1.frame.minY, $1.frame.minX) }
+            .map { ScrollAnchor(id: $0.id, offset: y - $0.frame.minY) }
+        }
+
+        private func restore(_ anchor: ScrollAnchor, in result: JustifiedGridLayoutResult) {
+            guard let scrollView, let frame = result.assetIndexPaths[anchor.id].flatMap(result.frame) else { return }
+            let y = min(max(0, frame.minY + anchor.offset), max(0, result.totalHeight - scrollView.contentSize.height))
+            guard abs(y - scrollView.contentView.bounds.minY) > 0.5 else { return }
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: y))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+
+        /// Whether the grid would look the same. Unchanged text is compared by address, so this is quick.
+        private static func looksSame(_ a: [AssetRecord], _ b: [AssetRecord]) -> Bool {
+            a.count == b.count && a.indices.allSatisfy { looksSame(a[$0], b[$0]) }
+        }
+
+        fileprivate static func looksSame(_ a: AssetRecord, _ b: AssetRecord) -> Bool {
+            a.id == b.id && a.isFavorite == b.isFavorite && a.thumbhash == b.thumbhash && a.width == b.width && a.height == b.height
+                && a.localDateTime == b.localDateTime && a.stackId == b.stackId && a.type == b.type && a.duration == b.duration
+                && a.livePhotoVideoId == b.livePhotoVideoId && a.visibility == b.visibility && a.originalFileName == b.originalFileName
+        }
+
+        private func stackCount(of asset: AssetRecord) -> Int { asset.stackId.flatMap { parent.stackCounts[$0] } ?? 0 }
+        private func isExpanded(_ asset: AssetRecord) -> Bool { asset.stackId.map(parent.expandedStackIds.contains) ?? false }
+
         private func handleScrollChange() {
             reportScrollMetrics(isScrolling: true)
             scrollIdleTask?.cancel()
@@ -1506,6 +1605,15 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             let y = scrollView.contentView.bounds.origin.y
             let vp = scrollView.contentSize.height
             parent.onScrollChanged(y, currentLayout.totalHeight, vp, isScrolling)
+        }
+
+        /// Shows the same place as before the window was closed.
+        private func applyInitialScroll() {
+            guard let y = parent.bridge.initialScrollY, let scrollView else { return }
+            let maxY = max(0, currentLayout.totalHeight - scrollView.contentSize.height)
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: min(y, maxY)))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            parent.bridge.didApplyInitialScroll = true
         }
 
         private func jumpToScrollY(_ y: CGFloat) {
@@ -1595,17 +1703,16 @@ struct PhotoGridCollectionView: NSViewRepresentable {
 
         func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
             let item = collectionView.makeItem(withIdentifier: PhotoGridItem.identifier, for: indexPath)
-            guard let photoItem = item as? PhotoGridItem,
-                  let asset = currentLayout.asset(at: indexPath),
-                  let frame = currentLayout.frame(for: indexPath) else {
-                return item
-            }
+            if let photoItem = item as? PhotoGridItem { configure(photoItem, at: indexPath) }
+            return item
+        }
+
+        private func configure(_ photoItem: PhotoGridItem, at indexPath: IndexPath) {
+            guard let collectionView, let asset = currentLayout.asset(at: indexPath), let frame = currentLayout.frame(for: indexPath) else { return }
 
             let scale = collectionView.window?.backingScaleFactor ?? 2.0
             let maxDim = Int((max(frame.width, frame.height) * scale).rounded())
             let bucketedSize = max(128, ((maxDim + 63) / 64) * 64)
-            let sCount = asset.stackId.flatMap { parent.stackCounts[$0] } ?? 0
-            let expanded = asset.stackId.map { parent.expandedStackIds.contains($0) } ?? false
 
             photoItem.isSingleSelectMode = (parent.selectedAssetIds.count <= 1)
             let selectedMonths = selectedMonthKeys()
@@ -1615,15 +1722,16 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             }
             photoItem.configure(
                 asset: asset,
-                stackCount: sCount,
-                isStackExpanded: expanded,
+                stackCount: stackCount(of: asset),
+                isStackExpanded: isExpanded(asset),
                 imageCache: parent.imageCache,
                 apiClient: parent.apiClient,
-                targetPixelSize: min(bucketedSize, 900)
+                targetPixelSize: min(bucketedSize, 900),
+                // When the window comes back, the photos are there at once
+                showsThumbnailAtOnce: parent.bridge.initialScrollY != nil
             )
             photoItem.setHeroHidden(hiddenHeroAssetId != nil && hiddenHeroAssetId == asset.id)
             photoItem.setDimmed(parent.bridge.dimmedAssetIds.contains(asset.id), animated: false)
-            return photoItem
         }
 
         func collectionView(
@@ -1755,8 +1863,6 @@ struct PhotoGridCollectionView: NSViewRepresentable {
                 if width > 40 {
                     recomputeLayout(
                         width: width,
-                        assetsSig: lastAssetsSignature,
-                        stackSig: lastStackSignature,
                         reloadCells: false,
                         animated: true,
                         syncSelectionIsSingle: !isMulti
@@ -1826,7 +1932,7 @@ struct PhotoGridCollectionView: NSViewRepresentable {
         func buildContextMenu(for indexPaths: [IndexPath]) -> NSMenu? {
             let assets = indexPaths.compactMap { currentLayout.asset(at: $0) }
             guard !assets.isEmpty else { return nil }
-            let ids = assets.map(\.id)
+            let ids = assets.map(\.id), access = parent.bridge.access
             let menu = NSMenu()
 
             if assets.count == 1, let single = assets.first {
@@ -1836,13 +1942,16 @@ struct PhotoGridCollectionView: NSViewRepresentable {
                 menu.addItem(openItem)
                 menu.addItem(.separator())
 
-                let downloadItem = NSMenuItem(title: "Download Original…", action: #selector(menuDownload(_:)), keyEquivalent: "")
-                downloadItem.target = self
-                downloadItem.representedObject = single
-                menu.addItem(downloadItem)
+                if access.canDownload {
+                    let downloadItem = NSMenuItem(title: "Download…", action: #selector(menuDownload(_:)), keyEquivalent: "")
+                    downloadItem.target = self
+                    downloadItem.representedObject = single
+                    menu.addItem(downloadItem)
+                }
             }
 
             if parent.isTrashMode {
+                guard access.canDelete else { return menu }
                 let restoreItem = NSMenuItem(title: "Restore", action: #selector(menuRestore(_:)), keyEquivalent: "")
                 restoreItem.target = self
                 restoreItem.representedObject = ids
@@ -1860,25 +1969,25 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             favItem.keyEquivalentModifierMask = []
             favItem.target = self
             favItem.representedObject = assets
-            menu.addItem(favItem)
+            if access.canUpdate { menu.addItem(favItem) }
 
             let copyItem = NSMenuItem(title: assets.count == 1 ? "Copy" : "Copy \(assets.count) Items", action: #selector(menuCopy(_:)), keyEquivalent: "c")
             copyItem.keyEquivalentModifierMask = [.command]
             copyItem.target = self
             copyItem.representedObject = assets
-            menu.addItem(copyItem)
+            if access.canDownload { menu.addItem(copyItem) }
 
             let shareItem = NSMenuItem(title: "Share…", action: #selector(menuShare(_:)), keyEquivalent: "")
             shareItem.target = self
             shareItem.representedObject = assets
-            menu.addItem(shareItem)
+            if access.canDownload { menu.addItem(shareItem) }
 
             menu.addItem(.separator())
 
             let albumItem = NSMenuItem(title: "Add to Album…", action: #selector(menuAddToAlbum(_:)), keyEquivalent: "")
             albumItem.target = self
             albumItem.representedObject = ids
-            menu.addItem(albumItem)
+            if access.canAddToAlbums { menu.addItem(albumItem) }
 
             if parent.onSetAlbumCover != nil, assets.count == 1, let single = assets.first {
                 let coverItem = NSMenuItem(title: "Set as Album Cover", action: #selector(menuSetAlbumCover(_:)), keyEquivalent: "")
@@ -1890,12 +1999,13 @@ struct PhotoGridCollectionView: NSViewRepresentable {
             let tagItem = NSMenuItem(title: "Tags", action: #selector(menuTag(_:)), keyEquivalent: "")
             tagItem.target = self
             tagItem.representedObject = ids
-            menu.addItem(tagItem)
+            if access.canTag { menu.addItem(tagItem) }
 
             if parent.onMoveTo != nil {
                 let submenu = NSMenu()
                 for destination in AssetDestination.allCases
-                where !assets.allSatisfy({ $0.visibility.lowercased() == destination.rawValue }) {
+                where !assets.allSatisfy({ $0.visibility.lowercased() == destination.rawValue })
+                    && (destination != .locked || access.canLock) {
                     let item = NSMenuItem(title: destination.title, action: #selector(menuMoveTo(_:)), keyEquivalent: "")
                     item.image = NSImage(systemSymbolName: destination.systemImage, accessibilityDescription: nil)
                     item.target = self
@@ -1908,6 +2018,7 @@ struct PhotoGridCollectionView: NSViewRepresentable {
                 menu.addItem(moveItem)
             }
 
+            guard access.canDelete else { return menu }
             menu.addItem(.separator())
 
             let trashItem = NSMenuItem(title: "Move to Trash", action: #selector(menuDelete(_:)), keyEquivalent: "")

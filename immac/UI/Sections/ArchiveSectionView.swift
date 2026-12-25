@@ -7,7 +7,7 @@ struct ArchiveSectionView: View {
     @State private var totalHeight: CGFloat = 1
     @State private var viewportHeight: CGFloat = 1
     @State private var isScrolling = false
-    @State private var layout: JustifiedGridLayoutResult = .empty
+    @State private var monthMarkers: [LayoutMonthMarker] = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -56,18 +56,18 @@ struct ArchiveSectionView: View {
                         onCopyAssets: { SharingHelper.copyAssetsToPasteboard($0, apiClient: appState.apiClient, appState: appState) },
                         onShareAssets: { assets, anchor in SharingHelper.shareAssets(assets, anchorView: anchor, apiClient: appState.apiClient, appState: appState) },
                         onDownloadOriginal: { asset in Task { await appState.downloadOriginalWithSavePanel(asset: asset) } },
-                        onAddToAlbum: { _ in appState.showAddToAlbumSheet = true },
-                        onTagAssets: { _ in appState.showTagSheet = true },
+                        onAddToAlbum: { appState.pickAlbums(for: $0) },
+                        onTagAssets: { appState.pickTags(for: $0) },
                         onScrollChanged: { y, total, vp, scrolling in
                             scrollY = y; totalHeight = total; viewportHeight = vp; isScrolling = scrolling
                         },
-                        onLayoutUpdated: { layout = $0; totalHeight = $0.totalHeight },
+                        onLayoutUpdated: { monthMarkers = $0.monthMarkers; totalHeight = $0.totalHeight },
                         dragExportProvider: { SharingHelper.makeFilePromiseProvider(for: $0, appState: appState) },
                         onMoveTo: appState.moveHandler
                     )
 
                     DateScrollbarOverlay(
-                        monthMarkers: layout.monthMarkers,
+                        monthMarkers: monthMarkers,
                         totalHeight: totalHeight,
                         viewportHeight: viewportHeight,
                         currentScrollY: $scrollY,

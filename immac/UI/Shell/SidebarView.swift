@@ -16,7 +16,7 @@ struct SidebarView: View {
         for item in appState.settings.sidebarItems {
             if let group = item.group {
                 groups.append(PageGroup(group: group))
-            } else if item.isEnabled, let page = item.section {
+            } else if item.isEnabled, let page = item.section, appState.isAvailable(page) {
                 groups[groups.count - 1].pages.append(page)
             }
         }
@@ -62,7 +62,8 @@ struct SidebarView: View {
             .padding(.horizontal, 6)
             .padding(.bottom, 6)
         }
-        .navigationSplitViewColumnWidth(min: 200, ideal: 225, max: 280)
+        // The panel on the right opens as wide as this, and its controls need the room
+        .navigationSplitViewColumnWidth(min: 230, ideal: 240, max: 300)
     }
 
     private func rows(for pages: [SidebarSection]) -> some View {

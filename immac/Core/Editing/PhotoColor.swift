@@ -139,7 +139,8 @@ struct PhotoColor: Equatable, Sendable {
             .transformed(by: CGAffineTransform(scaleX: extent.width / CGFloat(size), y: extent.height / CGFloat(size)))
             .transformed(by: CGAffineTransform(translationX: extent.minX, y: extent.minY))
             .cropped(to: extent)
-            .composited(over: photo)
+            // Leaves clear places clear, where the background was taken away
+            .applyingFilter("CISourceAtopCompositing", parameters: [kCIInputBackgroundImageKey: photo])
     }
 
     // MARK: Color table
@@ -259,8 +260,10 @@ final class PhotoColorPreview: @unchecked Sendable { // CIContext and CIImage ar
     }
 
     /// `isDraft` is quicker, for while a slider is moving.
-    func render(_ color: PhotoColor, isDraft: Bool) -> CGImage? {
-        draw(color.apply(to: isDraft ? draft : full))
+    func render(_ color: PhotoColor, background: PhotoBackground?, subjects: PhotoSubjects?, isDraft: Bool) -> CGImage? {
+        let image = color.apply(to: isDraft ? draft : full)
+        guard let background, let mask = try? subjects?.previewMask(for: background.subjects, from: full) else { return draw(image) }
+        return draw(background.apply(to: image, mask: mask))
     }
 
     func thumbnail(_ filter: PhotoColor.Filter?) -> CGImage? {

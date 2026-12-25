@@ -86,15 +86,17 @@ enum SharingHelper {
         appState.downloads.add(assets.map { DownloadFile(size: $0.fileSizeInByte) }, showAfter: .seconds(1))
     }
 
-    /// Creates an `NSFilePromiseProvider` for dragging original media directly out to Finder/Desktop/Messages.
+    /// Creates an `NSFilePromiseProvider` for dragging a photo, as it looks in immac, or a video directly out to Finder/Desktop/Messages.
     static func makeFilePromiseProvider(for asset: AssetRecord, appState: AppState) -> NSFilePromiseProvider {
         let filename = asset.originalFileName ?? "\(asset.id).\(asset.isVideo ? "mp4" : "jpg")"
         let ext = (filename as NSString).pathExtension
         let fileType = UTType(filenameExtension: ext)?.identifier
             ?? (asset.isVideo ? UTType.movie.identifier : UTType.jpeg.identifier)
         let delegate = AssetFilePromiseDelegate(
-            assetId: asset.id, filename: filename, size: asset.fileSizeInByte, apiClient: appState.apiClient, downloads: appState.downloads
+            assetId: asset.id, filename: filename, size: asset.fileSizeInByte, isVideo: asset.isVideo,
+            apiClient: appState.apiClient, downloads: appState.downloads
         )
+        if !asset.isVideo, asset.livePhotoVideoId == nil { delegate.findFormat() }
         let provider = NSFilePromiseProvider(fileType: fileType, delegate: delegate)
         provider.userInfo = delegate // Retain delegate strongly for the lifetime of the drag promise
         return provider
@@ -105,7 +107,11 @@ enum SharingHelper {
         let promises = items.compactMap { ($0.item as? NSFilePromiseProvider)?.delegate as? AssetFilePromiseDelegate }
         for (promise, name) in zip(promises, uniqueFileNames(promises.map(\.fileName))) { promise.fileName = name }
         let drag = DraggedFiles(sizes: Dictionary(promises.map { ($0.assetId, $0.size) }) { first, _ in first })
-        for promise in promises { promise.drag = drag }
+        let names = Set(promises.map { $0.fileName.lowercased() })
+        for promise in promises {
+            promise.drag = drag
+            promise.namesInDrag = names
+        }
     }
 
     /// Numbers repeated names like Finder does: "IMG_1.jpg", "IMG_1 2.jpg". Names that differ only
@@ -144,10 +150,15 @@ nonisolated final class AssetFilePromiseDelegate: NSObject, NSFilePromiseProvide
 
     let assetId: String
     let size: Int64?
+    private let isVideo: Bool
     private let apiClient: ImmichAPIClient
     private let downloads: DownloadTracker
     private let name: Mutex<String>
     private let sharedDrag = Mutex<DraggedFiles?>(nil)
+    private let namesTogether = Mutex<Set<String>>([])
+    /// The edited version's format, and whether the server still has to say.
+    private let format = Mutex<(name: String?, isAwaited: Bool)>((nil, false))
+    private let formatKnown = DispatchSemaphore(value: 0)
 
     var fileName: String {
         get { name.withLock { $0 } }
@@ -160,16 +171,45 @@ nonisolated final class AssetFilePromiseDelegate: NSObject, NSFilePromiseProvide
         set { sharedDrag.withLock { $0 = newValue } }
     }
 
-    init(assetId: String, filename: String, size: Int64?, apiClient: ImmichAPIClient, downloads: DownloadTracker) {
+    /// In lower case.
+    var namesInDrag: Set<String> {
+        get { namesTogether.withLock { $0 } }
+        set { namesTogether.withLock { $0 = newValue } }
+    }
+
+    /// Immich saves edited photos as JPEG, so the file may need another ending than the original's.
+    /// The name has to be known when the photo is dropped, so this asks as the drag begins.
+    func findFormat() {
+        guard !["jpg", "jpeg", "gif", "svg"].contains((fileName as NSString).pathExtension.lowercased()) else { return }
+        format.withLock { $0.isAwaited = true }
+        Task.detached(priority: .userInitiated) { [self] in
+            let found = try? await apiClient.editedFileExtension(assetId: assetId)
+            format.withLock { $0 = (found, false) }
+            formatKnown.signal()
+        }
+    }
+
+    /// The name with the ending of the file that will be saved. Waits a moment if the server hasn't answered yet.
+    func nameToSave() -> String {
+        if format.withLock({ $0.isAwaited }), formatKnown.wait(timeout: .now() + 0.5) == .success { formatKnown.signal() }
+        let name = fileName
+        guard let ending = format.withLock({ $0.name }), ending.lowercased() != (name as NSString).pathExtension.lowercased() else { return name }
+        let base = (name as NSString).deletingPathExtension
+        let edited = "\(base).\(ending)"
+        return namesInDrag.contains(edited.lowercased()) ? "\(base) edited.\(ending)" : edited
+    }
+
+    init(assetId: String, filename: String, size: Int64?, isVideo: Bool, apiClient: ImmichAPIClient, downloads: DownloadTracker) {
         self.assetId = assetId
         self.size = size
+        self.isVideo = isVideo
         self.downloads = downloads
         self.name = Mutex(filename)
         self.apiClient = apiClient
     }
 
     func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
-        fileName
+        nameToSave()
     }
 
     func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
@@ -183,11 +223,11 @@ nonisolated final class AssetFilePromiseDelegate: NSObject, NSFilePromiseProvide
     ) {
         let outcome = DownloadOutcome()
         let finished = DispatchSemaphore(value: 0)
-        Task.detached(priority: .userInitiated) { [apiClient, downloads, assetId, size, drag] in
+        Task.detached(priority: .userInitiated) { [apiClient, downloads, assetId, size, drag, isVideo] in
             do {
                 let id = await downloads.add(dropped: assetId, size: size, of: drag, in: url.deletingLastPathComponent())
                 _ = try await downloads.run(id) {
-                    try await apiClient.downloadOriginalToFile(assetId: assetId, destinationURL: url, probe: $0)
+                    try await apiClient.downloadOriginalToFile(assetId: assetId, destinationURL: url, edited: !isVideo, keepsName: true, probe: $0)
                 }
             } catch {
                 outcome.error.withLock { $0 = error }

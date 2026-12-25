@@ -5,11 +5,12 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var appState: AppState?
     var statusBarController: StatusBarController?
-    private var webSocketClient: ImmichWebSocketClient?
+    private var systemEvents: SystemEvents?
     private var backgroundScheduler: BackgroundSyncScheduler?
     private var watchedFolders: WatchedFolders?
     private var windowCloseObserver: NSObjectProtocol?
     private var windowOpenObserver: NSObjectProtocol?
+    private var activeObserver: NSObjectProtocol?
     private var dropPopup: DropPopupController?
     private var launchState: AppState?
     private var hasLaunched = false
@@ -37,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startIfReady() {
         guard hasLaunched, let state = launchState else { return }
         launchState = nil
+        if startsInMenuBar { state.isWindowOpen = false }
         attach(appState: state)
         Task { await state.bootstrapIfNeeded() }
         guard !startsInMenuBar else { return }
@@ -59,10 +61,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         pendingFinderURLs.append(contentsOf: urls)
         uploadPendingFinderFiles()
-        if let appState, appState.credentials == nil, !appState.isCheckingSession {
-            // Ask them to sign in. The upload starts afterwards
-            showMainWindow()
-        }
+        guard let appState else { return }
+        let needsSignIn = appState.credentials == nil && !appState.isCheckingSession
+        // Without the menu bar icon, only the window can show the upload
+        let isHidden = appState.settings.runInBackground && !appState.settings.showMenuBarIcon && !hasVisibleWindow
+        if needsSignIn || isHidden { showMainWindow() }
     }
 
     private func uploadPendingFinderFiles() {
@@ -86,7 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onOpenWindow: { [weak self] in self?.showMainWindow() },
             onOpenSettings: { [weak self] in self?.showSettings() }
         )
-        statusBarController?.setVisible(appState.settings.runInBackground)
+        statusBarController?.setVisible(appState.settings.isMenuBarIconShown)
         dropPopup = DropPopupController(
             appState: appState,
             menuBarIconFrame: { [weak self] in self?.statusBarController?.iconFrame },
@@ -95,16 +98,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         backgroundScheduler = BackgroundSyncScheduler { [weak appState] in
             Task { @MainActor in
-                await appState?.performDeltaSync()
+                await appState?.performDeltaSync(isCatchUp: true)
             }
         }
         watchedFolders = WatchedFolders { [weak appState] urls in
-            appState?.uploadManager.enqueue(urls: urls)
+            appState?.uploadManager.enqueue(urls: urls, isAutomatic: true)
         } onMissingChanged: { [weak appState] missing in
             appState?.missingWatchedFolders = missing
-        } onMoved: { [weak appState] id, path in
-            guard let index = appState?.settings.watchedFolders.firstIndex(where: { $0.id == id }) else { return }
-            appState?.settings.watchedFolders[index].path = path
+        } onFolderChanged: { [weak appState] folder in
+            guard let index = appState?.settings.watchedFolders.firstIndex(where: { $0.id == folder.id }) else { return }
+            appState?.settings.watchedFolders[index] = folder
         }
         appState.uploadManager.onFileHandled = { [weak self] url in
             self?.watchedFolders?.markHandled(url)
@@ -112,14 +115,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let ws = ImmichWebSocketClient(
             api: appState.apiClient,
-            onStatusChanged: { [weak appState] mode in
-                appState?.realtimeStatusChanged(mode)
+            onConnected: { [weak appState] in
+                appState?.realtimeConnected()
             },
             onServerChanged: { [weak appState] in
                 appState?.serverChanged()
             }
         )
-        self.webSocketClient = ws
+        appState.realtime = ws
+        systemEvents = SystemEvents { [weak self] event in self?.systemChanged(event) }
 
         appState.onCredentialsChanged = { [weak self] _ in
             self?.reconfigureServices()
@@ -129,7 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         appState.onBackgroundModeChanged = { [weak self] in
             guard let self, let state = self.appState else { return }
-            self.statusBarController?.setVisible(state.settings.runInBackground)
+            self.statusBarController?.setVisible(state.settings.isMenuBarIconShown)
             self.updateDockIcon()
         }
         appState.onDropPopupChanged = { [weak self] in
@@ -151,20 +155,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor in
+                    // The closing window still counts as visible until the close finishes
+                    try? await Task.sleep(for: .milliseconds(200))
                     guard let self, let state = self.appState, state.settings.runInBackground else { return }
-                    defer {
-                        Task {
-                            // The closing window still counts as visible until the close finishes
-                            try? await Task.sleep(for: .milliseconds(200))
-                            self.updateDockIcon()
-                        }
-                    }
-                    // Immediately purge decoded RAM image cache when closing main window into background mode
-                    let visibleMainWindows = NSApp.windows.filter { $0.isVisible && $0.canBecomeMain }
-                    if visibleMainWindows.count <= 1 {
-                        await state.imageCache.purgeMemoryCache()
-                    }
+                    self.updateDockIcon()
+                    guard let window = AppState.mainWindow, !window.isVisible, !window.isMiniaturized else { return }
+                    state.closeWindowContents()
                 }
+            }
+        }
+
+        if activeObserver == nil {
+            activeObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.appState?.becameActive() }
             }
         }
 
@@ -174,7 +179,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor in self?.updateDockIcon() }
+                Task { @MainActor in
+                    self?.updateDockIcon()
+                    // For ways to open the window that don't go through here, such as the Window menu
+                    if AppState.mainWindow?.isVisible == true { self?.appState?.openWindowContents() }
+                }
             }
         }
 
@@ -185,6 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Without a Dock icon the app has no menu bar of its own, so bring that back before showing the window
         NSApp.setActivationPolicy(.regular)
         DispatchQueue.main.async { [weak self] in
+            self?.appState?.openWindowContents()
             NSApp.activate(ignoringOtherApps: true)
             if let existing = NSApp.windows.first(where: { $0.canBecomeMain && $0.identifier?.rawValue == "main" }) ??
                 NSApp.windows.first(where: { $0.canBecomeMain && $0.isVisible && !Self.isSettings($0) }) {
@@ -213,7 +223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Hides the Dock icon only while no window is open, and only if the menu bar icon is there to reopen the app.
+    /// Hides the Dock icon only while no window is open. Opening the app again from Finder or Spotlight brings it back.
     private func updateDockIcon() {
         guard let settings = appState?.settings else { return }
         let hasOpenWindow = NSApp.windows.contains {
@@ -228,31 +238,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        guard !hasVisibleWindows, appState != nil else { return true }
+        // The upload popup counts as a visible window for macOS, but doesn't show the app
+        guard !(hasVisibleWindows && hasVisibleWindow), appState != nil else { return true }
         showMainWindow()
         return false
+    }
+
+    private var hasVisibleWindow: Bool {
+        NSApp.windows.contains { $0.canBecomeMain && $0.isVisible }
+    }
+
+    private func systemChanged(_ event: SystemEvents.Event) {
+        guard let appState else { return }
+        appState.systemChanged(event)
+        let isBackAtMac = event == .wake || event == .unlock
+        if isBackAtMac || event == .volumesChanged {
+            watchedFolders?.check(rescanning: isBackAtMac && appState.settings.checkWatchedFoldersOnStart)
+        }
     }
 
     func reconfigureServices() {
         guard let state = appState else { return }
         if state.credentials != nil {
-            if state.settings.realtimeWebSocketEnabled {
-                Task { await webSocketClient?.start() }
-            } else {
-                Task { await webSocketClient?.stop() }
-                if state.connectionMode == .websocketConnected { state.connectionMode = .polling }
-            }
+            state.updateRealtime()
             backgroundScheduler?.configure(
                 intervalMinutes: state.settings.backgroundSyncMinutes,
                 pauseOnLowPowerOrConstrained: state.settings.pauseOnLowPowerOrConstrained
             )
             watchedFolders?.update(state.settings.watchedFolders, catchUp: state.settings.checkWatchedFoldersOnStart)
         } else {
-            Task { await webSocketClient?.stop() }
             backgroundScheduler?.stop()
             watchedFolders?.stopAll()
         }
-        statusBarController?.setVisible(state.settings.runInBackground)
+        statusBarController?.setVisible(state.settings.isMenuBarIconShown)
         dropPopup?.update()
         uploadPendingFinderFiles()
     }
@@ -287,6 +305,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         watchedFolders?.stopAll()
         backgroundScheduler?.stop()
-        Task { await webSocketClient?.stop() }
     }
 }

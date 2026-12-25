@@ -110,6 +110,7 @@ actor ImmichAPIClient {
     private let decoder: JSONDecoder
     private let encoder: JSONEncoder
     private var credentials: StoredCredentials?
+    let ownChanges = OwnChanges()
 
     /// `protocolClasses` lets the self-test answer requests itself instead of a server.
     init(credentials: StoredCredentials? = nil, protocolClasses: [AnyClass]? = nil) {
@@ -364,6 +365,15 @@ actor ImmichAPIClient {
         _ = try await performRaw(req, retries: retries)
     }
 
+    /// A sync may read the change before the answer to the request is here, so it is noted before and after.
+    private func asOwnChange<T: Sendable>(
+        to ids: [String], settlingFor time: TimeInterval = OwnChanges.detailTime, _ request: () async throws -> T
+    ) async throws -> T {
+        ownChanges.note(ids, settlingFor: time)
+        defer { ownChanges.note(ids, settlingFor: time) }
+        return try await request()
+    }
+
     private static func extractErrorMessage(from data: Data) -> String {
         guard !data.isEmpty else { return "" }
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -397,6 +407,11 @@ actor ImmichAPIClient {
 
     func fetchServerAbout() async throws -> ServerAboutDTO {
         try await requestJSON(ServerAboutDTO.self, path: "server/about", retries: 1)
+    }
+
+    /// Whether deleted items go to the trash, or are gone at once.
+    func isTrashEnabled() async throws -> Bool {
+        try await requestJSON(ServerFeaturesDTO.self, path: "server/features", retries: 1).trash
     }
 
     func login(baseURL: URL, email: String, password: String) async throws -> LoginResponse {
@@ -577,17 +592,17 @@ actor ImmichAPIClient {
 
     func updateAsset(id: String, update: AssetUpdateRequest) async throws -> AssetResponseDTO {
         let body = try encoder.encode(update)
-        return try await requestJSON(AssetResponseDTO.self, path: "assets/\(id)", method: "PUT", body: body)
+        return try await asOwnChange(to: [id]) { try await requestJSON(AssetResponseDTO.self, path: "assets/\(id)", method: "PUT", body: body) }
     }
 
     func bulkUpdateAssets(_ update: BulkAssetUpdateRequest) async throws {
         let body = try encoder.encode(update)
-        try await requestVoid(path: "assets", method: "PUT", body: body)
+        try await asOwnChange(to: update.ids) { try await requestVoid(path: "assets", method: "PUT", body: body) }
     }
 
     func deleteAssets(ids: [String], force: Bool = false) async throws {
         let body = try encoder.encode(DeleteAssetsRequest(ids: ids, force: force))
-        try await requestVoid(path: "assets", method: "DELETE", body: body, retries: 1)
+        try await asOwnChange(to: ids) { try await requestVoid(path: "assets", method: "DELETE", body: body, retries: 1) }
     }
 
     /// Previews show crops and turns made in Immich.
@@ -612,21 +627,40 @@ actor ImmichAPIClient {
     }
 
     /// Returns where the file was saved. An edited version can be another format than the original,
-    /// so with `edited` the file name's extension follows what the server sent.
+    /// so with `edited` the file name's extension follows what the server sent, unless the name was promised to someone.
     func downloadOriginalToFile(
-        assetId: String, destinationURL: URL, edited: Bool = false, probe: DownloadProbe? = nil
+        assetId: String, destinationURL: URL, edited: Bool = false, keepsName: Bool = false, probe: DownloadProbe? = nil
     ) async throws -> URL {
         let query = edited ? [URLQueryItem(name: "edited", value: "true")] : []
         var req = try makeRequest(path: "assets/\(assetId)/original", queryItems: query, timeout: 600)
         req.setValue("*/*", forHTTPHeaderField: "Accept")
         let (tempURL, http) = try await download(req, probe: probe)
         var destinationURL = destinationURL
-        if edited, let sent = http.suggestedFilename.map({ ($0 as NSString).pathExtension }), !sent.isEmpty,
+        if edited, !keepsName, let sent = http.suggestedFilename.map({ ($0 as NSString).pathExtension }), !sent.isEmpty,
            sent.lowercased() != destinationURL.pathExtension.lowercased() {
-            destinationURL = destinationURL.deletingPathExtension().appendingPathExtension(sent)
+            let base = destinationURL.deletingPathExtension()
+            destinationURL = base.appendingPathExtension(sent)
+            // Nobody agreed to replace a file with this name
+            var number = 2
+            while FileManager.default.fileExists(atPath: destinationURL.path) {
+                destinationURL = base.deletingLastPathComponent().appendingPathComponent("\(base.lastPathComponent) \(number).\(sent)")
+                number += 1
+            }
         }
         try Self.move(tempURL, to: destinationURL)
         return destinationURL
+    }
+
+    /// The format of the file that a download of the edited version would give, without downloading it.
+    func editedFileExtension(assetId: String) async throws -> String? {
+        let request = try makeRequest(
+            path: "assets/\(assetId)/original", method: "HEAD", queryItems: [URLQueryItem(name: "edited", value: "true")], timeout: 10
+        )
+        let (_, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.value(forHTTPHeaderField: "Content-Disposition") != nil, let name = http.suggestedFilename else { return nil }
+        let format = (name as NSString).pathExtension
+        return format.isEmpty ? nil : format
     }
 
     /// Downloads to a temporary file. If the server refuses, the error says why.
@@ -660,8 +694,9 @@ actor ImmichAPIClient {
         }
     }
 
+    /// Holds the edited version of photos that have one, like a single download. Servers before Immich v3 only know the originals.
     func downloadArchive(assetIds: [String], destinationURL: URL, probe: DownloadProbe? = nil) async throws -> URL {
-        let body = try encoder.encode(DownloadArchiveRequest(assetIds: assetIds))
+        let body = try encoder.encode(DownloadArchiveRequest(assetIds: assetIds, edited: true))
         var req = try makeRequest(path: "download/archive", method: "POST", body: body, timeout: 600)
         req.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
         let (tempURL, _) = try await download(req, probe: probe)
@@ -686,11 +721,11 @@ actor ImmichAPIClient {
     }
 
     func setAssetEdits(id: String, edits: [AssetEditDTO]) async throws {
-        try await requestVoid(path: "assets/\(id)/edits", method: "PUT", body: try encoder.encode(AssetEditsDTO(edits: edits)))
+        try await asOwnChange(to: [id], settlingFor: OwnChanges.processingTime) { try await requestVoid(path: "assets/\(id)/edits", method: "PUT", body: try encoder.encode(AssetEditsDTO(edits: edits))) }
     }
 
     func removeAssetEdits(id: String) async throws {
-        try await requestVoid(path: "assets/\(id)/edits", method: "DELETE")
+        try await asOwnChange(to: [id], settlingFor: OwnChanges.processingTime) { try await requestVoid(path: "assets/\(id)/edits", method: "DELETE") }
     }
 
     /// Puts a new file in the same albums as another one, with its sidecar file.
@@ -699,7 +734,7 @@ actor ImmichAPIClient {
             sourceId: sourceId, targetId: targetId,
             sharedLinks: includingFavoriteAndLinks, favorite: includingFavoriteAndLinks
         ))
-        try await requestVoid(path: "assets/copy", method: "PUT", body: body)
+        try await asOwnChange(to: [targetId], settlingFor: OwnChanges.processingTime) { try await requestVoid(path: "assets/copy", method: "PUT", body: body) }
     }
 
     // MARK: - Uploads
@@ -735,7 +770,7 @@ actor ImmichAPIClient {
 
         let delegate = self.uploadDelegate
         let taskBox = UploadTaskBox()
-        return try await withTaskCancellationHandler {
+        let answer: AssetUploadResponse = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let task = self.session.uploadTask(with: request, fromFile: fileURL) { data, response, error in
                     if let error {
@@ -768,21 +803,24 @@ actor ImmichAPIClient {
         } onCancel: {
             taskBox.cancel()
         }
+        if answer.status?.lowercased() != "duplicate" { ownChanges.note([answer.id], settlingFor: OwnChanges.processingTime) }
+        return answer
     }
 
     // MARK: - Trash
 
     func restoreTrashAssets(ids: [String]) async throws {
         let body = try encoder.encode(BulkAssetIdsRequest(ids: ids))
-        try await requestVoid(path: "trash/restore/assets", method: "POST", body: body)
+        try await asOwnChange(to: ids) { try await requestVoid(path: "trash/restore/assets", method: "POST", body: body) }
     }
 
-    func restoreAllTrash() async throws {
-        try await requestVoid(path: "trash/restore", method: "POST")
+    /// `ids` are the photos known to be in the Trash.
+    func restoreAllTrash(_ ids: [String]) async throws {
+        try await asOwnChange(to: ids) { try await requestVoid(path: "trash/restore", method: "POST") }
     }
 
-    func emptyTrash() async throws {
-        try await requestVoid(path: "trash/empty", method: "POST")
+    func emptyTrash(_ ids: [String]) async throws {
+        try await asOwnChange(to: ids) { try await requestVoid(path: "trash/empty", method: "POST") }
     }
 
     // MARK: - Search
@@ -809,6 +847,10 @@ actor ImmichAPIClient {
             query.append(URLQueryItem(name: "shared", value: shared ? "true" : "false"))
         }
         return try await requestJSON([AlbumDTO].self, path: "albums", queryItems: query)
+    }
+
+    func fetchAlbums(containing assetId: String) async throws -> [AlbumDTO] {
+        try await requestJSON([AlbumDTO].self, path: "albums", queryItems: [URLQueryItem(name: "assetId", value: assetId)])
     }
 
     func fetchAlbum(id: String) async throws -> AlbumDTO {
@@ -839,26 +881,28 @@ actor ImmichAPIClient {
 
     func createAlbum(_ req: CreateAlbumRequest) async throws -> AlbumDTO {
         let body = try encoder.encode(req)
-        return try await requestJSON(AlbumDTO.self, path: "albums", method: "POST", body: body)
+        let album = try await requestJSON(AlbumDTO.self, path: "albums", method: "POST", body: body)
+        ownChanges.note([album.id])
+        return album
     }
 
     func updateAlbum(id: String, update: UpdateAlbumRequest) async throws -> AlbumDTO {
         let body = try encoder.encode(update)
-        return try await requestJSON(AlbumDTO.self, path: "albums/\(id)", method: "PATCH", body: body)
+        return try await asOwnChange(to: [id]) { try await requestJSON(AlbumDTO.self, path: "albums/\(id)", method: "PATCH", body: body) }
     }
 
     func deleteAlbum(id: String) async throws {
-        try await requestVoid(path: "albums/\(id)", method: "DELETE")
+        try await asOwnChange(to: [id]) { try await requestVoid(path: "albums/\(id)", method: "DELETE") }
     }
 
     func addAssetsToAlbum(albumId: String, assetIds: [String]) async throws -> [AlbumAssetResultDTO] {
         let body = try encoder.encode(AlbumAssetsRequest(ids: assetIds))
-        return try await requestJSON([AlbumAssetResultDTO].self, path: "albums/\(albumId)/assets", method: "PUT", body: body)
+        return try await asOwnChange(to: assetIds + [albumId]) { try await requestJSON([AlbumAssetResultDTO].self, path: "albums/\(albumId)/assets", method: "PUT", body: body) }
     }
 
     func removeAssetsFromAlbum(albumId: String, assetIds: [String]) async throws -> [AlbumAssetResultDTO] {
         let body = try encoder.encode(AlbumAssetsRequest(ids: assetIds))
-        return try await requestJSON([AlbumAssetResultDTO].self, path: "albums/\(albumId)/assets", method: "DELETE", body: body)
+        return try await asOwnChange(to: assetIds + [albumId]) { try await requestJSON([AlbumAssetResultDTO].self, path: "albums/\(albumId)/assets", method: "DELETE", body: body) }
     }
 
     // MARK: - Partners & Shared Links
@@ -900,12 +944,12 @@ actor ImmichAPIClient {
 
     func updatePerson(id: String, update: PersonUpdateRequest) async throws -> PersonDTO {
         let body = try encoder.encode(update)
-        return try await requestJSON(PersonDTO.self, path: "people/\(id)", method: "PUT", body: body)
+        return try await asOwnChange(to: [id]) { try await requestJSON(PersonDTO.self, path: "people/\(id)", method: "PUT", body: body) }
     }
 
     func mergePeople(targetId: String, sourceIds: [String]) async throws {
         let body = try encoder.encode(PersonMergeRequest(ids: sourceIds))
-        try await requestVoid(path: "people/\(targetId)/merge", method: "POST", body: body)
+        try await asOwnChange(to: sourceIds + [targetId]) { try await requestVoid(path: "people/\(targetId)/merge", method: "POST", body: body) }
     }
 
     func fetchFaces(assetId: String) async throws -> [AssetFaceDTO] {
@@ -937,12 +981,12 @@ actor ImmichAPIClient {
 
     func tagAssets(tagId: String, assetIds: [String]) async throws {
         let body = try encoder.encode(BulkAssetIdsRequest(ids: assetIds))
-        try await requestVoid(path: "tags/\(tagId)/assets", method: "PUT", body: body)
+        try await asOwnChange(to: assetIds) { try await requestVoid(path: "tags/\(tagId)/assets", method: "PUT", body: body) }
     }
 
     func untagAssets(tagId: String, assetIds: [String]) async throws {
         let body = try encoder.encode(BulkAssetIdsRequest(ids: assetIds))
-        try await requestVoid(path: "tags/\(tagId)/assets", method: "DELETE", body: body)
+        try await asOwnChange(to: assetIds) { try await requestVoid(path: "tags/\(tagId)/assets", method: "DELETE", body: body) }
     }
 
     func fetchStacks() async throws -> [StackDTO] {
@@ -955,7 +999,7 @@ actor ImmichAPIClient {
 
     /// The first asset becomes the cover.
     func createStack(assetIds: [String]) async throws {
-        try await requestVoid(path: "stacks", method: "POST", body: try encoder.encode(CreateStackRequest(assetIds: assetIds)))
+        try await asOwnChange(to: assetIds) { try await requestVoid(path: "stacks", method: "POST", body: try encoder.encode(CreateStackRequest(assetIds: assetIds))) }
     }
 
     func fetchDuplicates() async throws -> [DuplicateGroupDTO] {

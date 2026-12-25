@@ -31,6 +31,23 @@ final class DatabaseManager: Sendable {
         try migrate()
     }
 
+    /// Runs several writes as one, which is much faster than each on its own. If one fails, none of them happened.
+    func inOneTransaction(_ body: () throws -> Void) throws {
+        try write { _ in try body() }
+    }
+
+    private func write<T>(_ body: (Database) throws -> T) throws -> T {
+        try dbPool.unsafeReentrantWrite { db in
+            if db.isInsideTransaction { return try body(db) }
+            var result: T?
+            try db.inTransaction {
+                result = try body(db)
+                return .commit
+            }
+            return result!
+        }
+    }
+
     func journalMode() throws -> String {
         try dbPool.read { db in
             try String.fetchOne(db, sql: "PRAGMA journal_mode") ?? ""
@@ -191,7 +208,7 @@ final class DatabaseManager: Sendable {
     /// Like `upsertAssets`, and returns what is different now.
     func upsertAssetsNotingChanges(_ incoming: [AssetRecord]) throws -> SyncChanges {
         guard !incoming.isEmpty else { return SyncChanges() }
-        return try dbPool.write { db in
+        return try write { db in
             var changes = SyncChanges()
             for record in incoming {
                 if let tombstone = try AssetTombstoneRecord.fetchOne(db, key: record.id) {
@@ -238,7 +255,7 @@ final class DatabaseManager: Sendable {
 
     func applyExifUpdates(_ exifs: [SyncAssetExifV1DTO]) throws {
         guard !exifs.isEmpty else { return }
-        try dbPool.write { db in
+        try write { db in
             for exif in exifs {
                 let rawW = exif.exifImageWidth ?? 0
                 let rawH = exif.exifImageHeight ?? 0
@@ -284,7 +301,7 @@ final class DatabaseManager: Sendable {
     func deleteAssets(ids: [String], recordTombstone: Bool = true) throws {
         guard !ids.isEmpty else { return }
         let now = Date().timeIntervalSince1970
-        try dbPool.write { db in
+        try write { db in
             for id in ids {
                 try db.execute(sql: "DELETE FROM assets WHERE id = ?", arguments: [id])
                 try db.execute(sql: "DELETE FROM album_assets WHERE assetId = ?", arguments: [id])
@@ -301,7 +318,7 @@ final class DatabaseManager: Sendable {
         guard !ids.isEmpty else { return }
         let placeholders = ids.map { _ in "?" }.joined(separator: ",")
         let deletedAt: String? = trashed ? MediaFormatting.isoStandard.string(from: Date()) : nil
-        try dbPool.write { db in
+        try write { db in
             var args: [DatabaseValueConvertible?] = [trashed, deletedAt]
             args.append(contentsOf: ids)
             try db.execute(
@@ -314,7 +331,7 @@ final class DatabaseManager: Sendable {
     func setAssetsVisibility(ids: [String], visibility: String) throws {
         guard !ids.isEmpty else { return }
         let placeholders = ids.map { _ in "?" }.joined(separator: ",")
-        try dbPool.write { db in
+        try write { db in
             try db.execute(
                 sql: "UPDATE assets SET visibility = ? WHERE id IN (\(placeholders))",
                 arguments: StatementArguments([visibility] + ids)
@@ -325,7 +342,7 @@ final class DatabaseManager: Sendable {
     func setAssetsFavorite(ids: [String], isFavorite: Bool) throws {
         guard !ids.isEmpty else { return }
         let placeholders = ids.map { _ in "?" }.joined(separator: ",")
-        try dbPool.write { db in
+        try write { db in
             var args: [DatabaseValueConvertible?] = [isFavorite]
             args.append(contentsOf: ids)
             try db.execute(
@@ -337,7 +354,7 @@ final class DatabaseManager: Sendable {
 
     func upsertAlbums(_ records: [AlbumRecord]) throws {
         guard !records.isEmpty else { return }
-        try dbPool.write { db in
+        try write { db in
             for record in records {
                 try record.save(db)
             }
@@ -346,7 +363,7 @@ final class DatabaseManager: Sendable {
 
     func deleteAlbums(ids: [String]) throws {
         guard !ids.isEmpty else { return }
-        try dbPool.write { db in
+        try write { db in
             for id in ids {
                 try db.execute(sql: "DELETE FROM albums WHERE id = ?", arguments: [id])
                 try db.execute(sql: "DELETE FROM album_assets WHERE albumId = ?", arguments: [id])
@@ -357,7 +374,7 @@ final class DatabaseManager: Sendable {
     /// Returns the albums that gained something.
     func upsertAlbumAssets(_ pairs: [AlbumAssetRecord]) throws -> Set<String> {
         guard !pairs.isEmpty else { return [] }
-        return try dbPool.write { db in
+        return try write { db in
             var changed: Set<String> = []
             for pair in pairs where try !pair.exists(db) {
                 try pair.insert(db)
@@ -370,7 +387,7 @@ final class DatabaseManager: Sendable {
     /// Returns the albums that lost something.
     func deleteAlbumAssets(_ pairs: [AlbumAssetRecord]) throws -> Set<String> {
         guard !pairs.isEmpty else { return [] }
-        return try dbPool.write { db in
+        return try write { db in
             var changed: Set<String> = []
             for pair in pairs {
                 try db.execute(
@@ -385,14 +402,14 @@ final class DatabaseManager: Sendable {
 
     func upsertPeople(_ records: [PersonRecord]) throws {
         guard !records.isEmpty else { return }
-        try dbPool.write { db in
+        try write { db in
             for record in records { try record.save(db) }
         }
     }
 
     func deletePeople(ids: [String]) throws {
         guard !ids.isEmpty else { return }
-        try dbPool.write { db in
+        try write { db in
             for id in ids {
                 try db.execute(sql: "DELETE FROM people WHERE id = ?", arguments: [id])
             }
@@ -401,21 +418,21 @@ final class DatabaseManager: Sendable {
 
     func upsertTags(_ records: [TagRecord]) throws {
         guard !records.isEmpty else { return }
-        try dbPool.write { db in
+        try write { db in
             for record in records { try record.save(db) }
         }
     }
 
     func upsertMemories(_ records: [MemoryRecord]) throws {
         guard !records.isEmpty else { return }
-        try dbPool.write { db in
+        try write { db in
             for record in records { try record.save(db) }
         }
     }
 
     func deleteMemories(ids: [String]) throws {
         guard !ids.isEmpty else { return }
-        try dbPool.write { db in
+        try write { db in
             for id in ids {
                 try db.execute(sql: "DELETE FROM memories WHERE id = ?", arguments: [id])
                 try db.execute(sql: "DELETE FROM memory_assets WHERE memoryId = ?", arguments: [id])
@@ -425,37 +442,44 @@ final class DatabaseManager: Sendable {
 
     func upsertMemoryAssets(_ pairs: [MemoryAssetRecord]) throws {
         guard !pairs.isEmpty else { return }
-        try dbPool.write { db in
+        try write { db in
             for pair in pairs { try pair.save(db) }
         }
     }
 
     func upsertStacks(_ records: [StackRecord]) throws {
         guard !records.isEmpty else { return }
-        try dbPool.write { db in
+        try write { db in
             for record in records { try record.save(db) }
         }
     }
 
-    func deleteStacks(ids: [String]) throws {
-        guard !ids.isEmpty else { return }
-        try dbPool.write { db in
+    /// Returns the photos that were in them.
+    @discardableResult
+    func deleteStacks(ids: [String]) throws -> [String] {
+        guard !ids.isEmpty else { return [] }
+        return try write { db in
+            var members: [String] = []
             for id in ids {
+                members += try String.fetchAll(db, sql: "SELECT id FROM assets WHERE stackId = ?", arguments: [id])
                 try db.execute(sql: "DELETE FROM stacks WHERE id = ?", arguments: [id])
                 try db.execute(sql: "UPDATE assets SET stackId = NULL WHERE stackId = ?", arguments: [id])
             }
+            return members
         }
     }
 
     func upsertPartners(_ records: [PartnerRecord]) throws {
         guard !records.isEmpty else { return }
-        try dbPool.write { db in
+        try write { db in
             for record in records { try record.save(db) }
         }
     }
 
-    func replaceAssetsForMonth(monthKey: String, with records: [AssetRecord]) throws {
-        try dbPool.write { db in
+    /// Returns the photos that came to this month or left it.
+    @discardableResult
+    func replaceAssetsForMonth(monthKey: String, with records: [AssetRecord]) throws -> Set<String> {
+        return try write { db in
             let incomingIds = Set(records.map(\.id))
             let existingIds = try String.fetchAll(
                 db,
@@ -469,17 +493,18 @@ final class DatabaseManager: Sendable {
             for record in records {
                 try record.save(db)
             }
+            return incomingIds.symmetricDifference(existingIds)
         }
     }
 
     func saveCheckpoint(entityType: String, ack: String) throws {
-        try dbPool.write { db in
+        try write { db in
             try SyncCheckpointRecord(entityType: entityType, ack: ack, updatedAt: Date().timeIntervalSince1970).save(db)
         }
     }
 
     func setMetadata(key: String, value: String) throws {
-        try dbPool.write { db in
+        try write { db in
             try SyncMetadataRecord(key: key, value: value).save(db)
         }
     }
@@ -491,7 +516,7 @@ final class DatabaseManager: Sendable {
     }
 
     func clearAllData() throws {
-        try dbPool.write { db in
+        try write { db in
             for table in [
                 "assets", "asset_tombstones", "albums", "album_assets",
                 "people", "tags", "asset_tags", "memories", "memory_assets",
@@ -575,6 +600,26 @@ final class DatabaseManager: Sendable {
                 }
             }
             return map
+        }
+    }
+
+    /// Those of the photos that are in the database, in no particular order.
+    /// What is stored now, also in the middle of a transaction.
+    func stored<Record: FetchableRecord & TableRecord & Identifiable>(_ type: Record.Type, _ ids: [String]) throws -> [String: Record] where Record.ID == String {
+        guard !ids.isEmpty else { return [:] }
+        return try write { db in Dictionary(try Record.fetchAll(db, keys: ids).map { ($0.id, $0) }) { $1 } }
+    }
+
+    func fetchAssets(ids: Set<String>) throws -> [AssetRecord] {
+        guard !ids.isEmpty else { return [] }
+        return try dbPool.read { db in try AssetRecord.fetchAll(db, keys: ids) }
+    }
+
+    /// The covers of those of the stacks that have one.
+    func fetchStackCovers(ids: Set<String>) throws -> [String: String] {
+        guard !ids.isEmpty else { return [:] }
+        return try dbPool.read { db in
+            try StackRecord.fetchAll(db, keys: ids).reduce(into: [:]) { $0[$1.id] = $1.primaryAssetId }
         }
     }
 

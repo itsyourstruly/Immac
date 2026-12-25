@@ -17,6 +17,12 @@ struct PhotoEdit: Equatable, Sendable {
     /// Perspective from -45 to 45. Above zero enlarges the right side, below zero the left.
     var horizontal: Double = 0
     var color = PhotoColor()
+    /// Drawings, shapes and text. Never empty.
+    var markup: PhotoMarkup?
+    /// Set when the background was taken away.
+    var background: PhotoBackground?
+    /// Blemishes painted over, in the order they were made. They belong to the original, before any turn or color.
+    var repairs: [PhotoRepair] = []
     /// Only used for videos.
     var clip = VideoClip()
     /// The chosen crop as a fraction of the turned photo. `visibleCrop` is what fits once straightened.
@@ -33,6 +39,7 @@ struct PhotoEdit: Equatable, Sendable {
         quarterTurns = (quarterTurns + (isFlipped ? 3 : 1)) % 4
         crop = CGRect(x: 1 - crop.maxY, y: crop.minX, width: crop.height, height: crop.width)
         (vertical, horizontal) = (0 - horizontal, vertical)
+        markup?.turnClockwise()
     }
 
     mutating func turnCounterclockwise() {
@@ -44,6 +51,7 @@ struct PhotoEdit: Equatable, Sendable {
         straighten = 0 - straighten // not -straighten, which turns 0 into a visible "-0.0"
         horizontal = 0 - horizontal
         crop.origin.x = 1 - crop.maxX
+        markup?.flip()
     }
 
     // MARK: Perspective
@@ -59,6 +67,13 @@ struct PhotoEdit: Equatable, Sendable {
             let depth = w0 + point.x * kx + point.y * ky
             return CGPoint(x: center.x + (point.x - center.x) / depth, y: center.y + (point.y - center.y) / depth)
         }
+
+        /// Where a moved point came from.
+        func undo(_ point: CGPoint) -> CGPoint {
+            let x = point.x - center.x, y = point.y - center.y
+            let depth = (w0 + center.x * kx + center.y * ky) / (1 - x * kx - y * ky)
+            return CGPoint(x: center.x + x * depth, y: center.y + y * depth)
+        }
     }
 
     /// `size` is the turned photo's size in any unit. Nil when there is no perspective.
@@ -70,6 +85,34 @@ struct PhotoEdit: Equatable, Sendable {
         return Perspective(
             kx: -2 * right / size.width, ky: 2 * up / size.height, w0: nearest + right - up,
             center: CGPoint(x: size.width / 2, y: size.height / 2)
+        )
+    }
+
+    /// Which point of the original photo is seen at a point of the frame. Both are fractions, from the top left.
+    func sourcePoint(at point: CGPoint, of source: CGSize) -> CGPoint {
+        let frame = frameSize(of: source), angle = -straighten * .pi / 180
+        let dx = (point.x - 0.5) * frame.width, dy = (point.y - 0.5) * frame.height
+        var spot = CGPoint(
+            x: frame.width / 2 + dx * cos(angle) - dy * sin(angle), y: frame.height / 2 + dx * sin(angle) + dy * cos(angle)
+        )
+        if let perspective = perspective(in: frame) { spot = perspective.undo(spot) }
+        spot = CGPoint(x: spot.x / frame.width, y: spot.y / frame.height)
+        if isFlipped { spot.x = 1 - spot.x }
+        for _ in 0..<quarterTurns { spot = CGPoint(x: spot.y, y: 1 - spot.x) }
+        return spot
+    }
+
+    /// Where a point of the original photo is seen in the frame. The way back from `sourcePoint`.
+    func framePoint(of point: CGPoint, in source: CGSize) -> CGPoint {
+        var spot = point
+        for _ in 0..<quarterTurns { spot = CGPoint(x: 1 - spot.y, y: spot.x) }
+        if isFlipped { spot.x = 1 - spot.x }
+        let frame = frameSize(of: source), angle = straighten * .pi / 180
+        spot = CGPoint(x: spot.x * frame.width, y: spot.y * frame.height)
+        if let perspective = perspective(in: frame) { spot = perspective.move(spot) }
+        let dx = spot.x - frame.width / 2, dy = spot.y - frame.height / 2
+        return CGPoint(
+            x: 0.5 + (dx * cos(angle) - dy * sin(angle)) / frame.width, y: 0.5 + (dx * sin(angle) + dy * cos(angle)) / frame.height
         )
     }
 
@@ -204,9 +247,9 @@ struct PhotoEdit: Equatable, Sendable {
 
     // MARK: Immich's own edits
 
-    /// The same edit as Immich stores it, or nil when Immich can't do it because of a tilt or color change.
+    /// The same edit as Immich stores it, or nil when Immich can't do it, as with a tilt, color change or drawing.
     func immichEdits(for source: CGSize) -> [AssetEditDTO]? {
-        guard abs(straighten) < 0.01, vertical == 0, horizontal == 0, color.isNeutral else { return nil }
+        guard abs(straighten) < 0.01, vertical == 0, horizontal == 0, color.isNeutral, markup == nil, background == nil, repairs.isEmpty else { return nil }
         var rect = crop
         if isFlipped { rect.origin.x = 1 - rect.maxX }
         for _ in 0..<quarterTurns {

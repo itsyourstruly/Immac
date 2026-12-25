@@ -17,6 +17,24 @@ struct UploadFailures {
     }
 }
 
+/// When the icon tells that a sync brought something from elsewhere: once for changes that arrive in a row.
+struct LibraryNews {
+    static let showTime: TimeInterval = 3
+    /// Without a window, syncs that follow each other are more than five seconds apart.
+    static let restTime: TimeInterval = 8
+
+    private(set) var isShown = false
+    private var last = Date.distantPast
+
+    /// `canShow` is false while the icon has something more important to tell.
+    mutating func arrive(at now: Date, canShow: Bool) {
+        if isShown || now >= last + Self.restTime { isShown = canShow }
+        last = now
+    }
+
+    mutating func end() { isShown = false }
+}
+
 /// What the menu bar icon tells, the most important thing first.
 enum MenuBarStatus: Equatable {
     struct Kinds: OptionSet {
@@ -30,6 +48,8 @@ enum MenuBarStatus: Equatable {
     case done(Kinds)
     /// Names the missing watched folders.
     case missingFolder(String)
+    /// A sync brought something from another device or person.
+    case updated
     case idle
 
     var label: String {
@@ -46,6 +66,7 @@ enum MenuBarStatus: Equatable {
         case .done(let kinds):
             return kinds == .upload ? "Upload complete" : kinds == .download ? "Download complete" : "Uploads and downloads complete"
         case .missingFolder(let text): return text
+        case .updated: return "Library updated"
         case .idle: return "immac"
         }
     }
@@ -59,7 +80,7 @@ struct MenuBarIcon: Equatable {
         case dropTarget
         /// Out of `fillSteps`.
         case filling(Int)
-        case done, failed, disconnected, missingFolder
+        case done, failed, disconnected, missingFolder, updated
     }
 
     var look: Look
@@ -116,6 +137,16 @@ struct MenuBarIcon: Equatable {
             guard let photo = Self.symbol("photo", color),
                   let missing = Self.symbol("photo.trianglebadge.exclamationmark", .systemYellow, color) else { break }
             missing.draw(in: NSRect(origin: photo.centered(in: rect).origin, size: missing.size))
+        case .updated:
+            // The photo sits higher in this symbol, to leave room for the badge
+            guard let photo = Self.symbol("photo", color),
+                  let updated = Self.symbol("photo.badge.arrow.down", .systemGreen, color) else { break }
+            var place = NSRect(origin: photo.centered(in: rect).origin, size: updated.size)
+            place.origin.y += photo.alignmentRect.minY - updated.alignmentRect.minY
+            // The arrow is a hole in the badge
+            NSColor.white.setFill()
+            NSBezierPath(ovalIn: NSRect(x: place.minX + 16, y: place.minY + 3, width: 6, height: 6)).fill()
+            updated.draw(in: place)
         }
         context.endTransparencyLayer()
     }

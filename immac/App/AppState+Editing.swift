@@ -39,7 +39,7 @@ extension AppState {
     func discardPhotoEdit() {
         let closesViewer = photoEditor?.closesViewerAfterDiscard ?? false
         withAnimation(.spring(duration: 0.25, bounce: 0.0)) { photoEditor = nil }
-        if closesViewer { dismissViewer() }
+        if closesViewer { dismissViewer() } else { photoEditEnded() }
     }
 
     /// Save keeps one item in the library: Immich's own edit where it can do the job, otherwise a
@@ -48,6 +48,8 @@ extension AppState {
         guard let session = photoEditor, session.isReady, session.hasChanges, !session.isSaving else { return }
         session.savingMessage = "Saving…"
         defer { session.savingMessage = nil }
+        await session.finishMarkup()
+        await session.finishRepairs()
         do {
             if session.asset.isVideo { return try await saveVideo(session, asCopy: asCopy) }
             if !asCopy, try await saveInImmich(session) { return }
@@ -100,11 +102,9 @@ extension AppState {
     private func saveAsNewFile(_ session: PhotoEditSession, asCopy: Bool) async throws {
         let asset = session.asset
         guard let data = session.originalData else { return }
-        let edit = session.edit
+        let edit = session.edit, subjects = session.subjects
         let name = asset.originalFileName ?? "\(asset.id).jpg"
-        let output = try await Task.detached(priority: .userInitiated) {
-            try PhotoExporter.export(data, edit: edit, fileName: name)
-        }.value
+        let output = try await PhotoExporter.export(data, edit: edit, subjects: subjects, fileName: name)
 
         session.savingMessage = "Uploading…"
         let newId = try await uploadManager.uploadEditedPhoto(
@@ -235,5 +235,6 @@ extension AppState {
             viewerContentRevision += 1
         }
         withAnimation(.spring(duration: 0.25, bounce: 0.0)) { photoEditor = nil }
+        photoEditEnded()
     }
 }

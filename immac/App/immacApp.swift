@@ -2,26 +2,19 @@ import SwiftUI
 import AppKit
 
 @main
+enum Launch {
+    /// Decided before the app or any of its windows and icons exist.
+    @MainActor static func main() {
+        if CommandLine.arguments.contains("--self-test") { SelfTestRunner.runAndExit() }
+        immacApp.main()
+    }
+}
+
 struct immacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var appState = AppState()
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
-
-    init() {
-        if CommandLine.arguments.contains("--self-test") {
-            let semaphore = DispatchSemaphore(value: 0)
-            var exitCode: Int32 = 1
-            Task { @MainActor in
-                exitCode = await SelfTestRunner.run()
-                semaphore.signal()
-            }
-            while semaphore.wait(timeout: .now() + 0.01) == .timedOut {
-                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
-            }
-            Foundation.exit(exitCode)
-        }
-    }
 
     var body: some Scene {
         Window("immac", id: "main") {
@@ -70,7 +63,7 @@ struct immacApp: App {
                 Divider()
 
                 Button("Select All") {
-                    appState.gridBridge.selectAll()
+                    appState.selectAll()
                 }
                 .keyboardShortcut("a", modifiers: .command)
             }

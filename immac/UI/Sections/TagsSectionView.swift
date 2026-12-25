@@ -8,6 +8,11 @@ struct TagsSectionView: View {
     @State private var newTagName = ""
     @State private var isLoading = false
 
+    init(appState: AppState) {
+        self.appState = appState
+        _selectedTag = State(initialValue: appState.remembered(\.tag) ?? nil)
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
@@ -70,8 +75,8 @@ struct TagsSectionView: View {
                             onCopyAssets: { SharingHelper.copyAssetsToPasteboard($0, apiClient: appState.apiClient, appState: appState) },
                             onShareAssets: { assets, anchor in SharingHelper.shareAssets(assets, anchorView: anchor, apiClient: appState.apiClient, appState: appState) },
                             onDownloadOriginal: { asset in Task { await appState.downloadOriginalWithSavePanel(asset: asset) } },
-                            onAddToAlbum: { _ in appState.showAddToAlbumSheet = true },
-                            onTagAssets: { _ in appState.showTagSheet = true },
+                            onAddToAlbum: { appState.pickAlbums(for: $0) },
+                            onTagAssets: { appState.pickTags(for: $0) },
                             onScrollChanged: { _, _, _, _ in },
                             onLayoutUpdated: { _ in },
                             onMoveTo: appState.moveHandler
@@ -83,9 +88,10 @@ struct TagsSectionView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .onChange(of: selectedTag, initial: true) { appState.pageMemory.tag = selectedTag }
         .task(id: selectedTag?.id) {
             guard let id = selectedTag?.id else { return }
-            await appState.loadAndFollow { changes in
+            await appState.loadAndFollow(showsUnseen: true) { changes in
                 changes.hasDetails || !changes.added.isEmpty || !changes.restored.isEmpty
                     || loadedAssets.contains { changes.updated.contains($0.id) }
             } load: { isQuiet in
@@ -93,11 +99,14 @@ struct TagsSectionView: View {
             }
         }
         .task {
-            if let list = try? await appState.apiClient.fetchTags() {
-                appState.tags = list
-            }
+            await appState.loadList(.tags)
         }
-        .onChange(of: appState.showTagSheet) { _, isShown in
+        .onChange(of: appState.tags) { _, tags in
+            // Renamed or deleted on another device
+            guard let tag = selectedTag else { return }
+            selectedTag = tags.first { $0.id == tag.id }
+        }
+        .onChange(of: appState.tagPicker != nil) { _, isShown in
             // Tags may have been changed or deleted in the sheet
             guard !isShown, let tag = selectedTag else { return }
             if appState.tags.contains(where: { $0.id == tag.id }) {

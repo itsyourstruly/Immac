@@ -198,16 +198,16 @@ enum StreamingUploadBuilder {
         return (tempURL, boundary)
     }
 
+    static func isSupportedMedia(_ path: String) -> Bool {
+        let ext = (path as NSString).pathExtension
+        guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else { return false }
+        return type.conforms(to: .image) || type.conforms(to: .movie) || type.conforms(to: .video) || type.conforms(to: .rawImage)
+    }
+
     static func scanMediaURLs(from inputs: [URL]) -> [URL] {
         let fm = FileManager.default
         var results: [URL] = []
         var seen = Set<URL>()
-
-        func isSupportedMedia(_ url: URL) -> Bool {
-            let ext = url.pathExtension
-            guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else { return false }
-            return type.conforms(to: .image) || type.conforms(to: .movie) || type.conforms(to: .video) || type.conforms(to: .rawImage)
-        }
 
         for input in inputs {
             let standardized = input.standardizedFileURL
@@ -222,13 +222,13 @@ enum StreamingUploadBuilder {
                     for case let fileURL as URL in enumerator {
                         if let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey]),
                            vals.isRegularFile == true,
-                           isSupportedMedia(fileURL),
+                           isSupportedMedia(fileURL.path),
                            seen.insert(fileURL.standardizedFileURL).inserted {
                             results.append(fileURL.standardizedFileURL)
                         }
                     }
                 }
-            } else if isSupportedMedia(standardized), seen.insert(standardized).inserted {
+            } else if isSupportedMedia(standardized.path), seen.insert(standardized).inserted {
                 results.append(standardized)
             }
         }
@@ -324,6 +324,7 @@ final class UploadManager {
     private(set) var isAddingToAlbum = false
     private(set) var albumError: String?
     @ObservationIgnored private var incomingURLs: [URL] = []
+    @ObservationIgnored private var incomingAreAutomatic = true
     @ObservationIgnored private var intakeTask: Task<Void, Never>?
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
     private var pumpTask: Task<Void, Never>?
@@ -380,15 +381,19 @@ final class UploadManager {
 
     /// Files that arrive together are collected briefly, because a drop delivers them one at a time
     /// and a Live Photo's two files must be seen together to be paired.
-    func enqueue(urls: [URL]) {
+    /// `isAutomatic` is for files nobody is waiting for, from watched folders.
+    func enqueue(urls: [URL], isAutomatic: Bool = false) {
+        if !isAutomatic { incomingAreAutomatic = false }
         incomingURLs.append(contentsOf: urls)
         guard intakeTask == nil else { return }
         intakeTask = Task {
             try? await Task.sleep(for: .milliseconds(250))
             let batch = incomingURLs
+            let isAutomatic = incomingAreAutomatic
             incomingURLs = []
+            incomingAreAutomatic = true
             intakeTask = nil
-            await addToQueue(batch)
+            await addToQueue(batch, isAutomatic: isAutomatic)
         }
     }
 
@@ -408,10 +413,12 @@ final class UploadManager {
         items.filter { $0.batchId == id }.compactMap(\.uploadedAssetId)
     }
 
-    private func addToQueue(_ urls: [URL], batchId: UUID? = nil) async {
-        let files = await Task.detached(priority: .userInitiated) {
+    private func addToQueue(_ urls: [URL], batchId: UUID? = nil, isAutomatic: Bool = false) async {
+        let findFiles = { @Sendable in
             await StreamingUploadBuilder.pairLivePhotos(in: StreamingUploadBuilder.scanMediaURLs(from: urls))
-        }.value
+        }
+        let files = isAutomatic
+            ? ((try? await atLowPriority(findFiles)) ?? []) : await Task.detached(priority: .userInitiated, operation: findFiles).value
         guard !files.isEmpty else { return }
 
         func size(of url: URL) -> Int64 {
@@ -431,15 +438,18 @@ final class UploadManager {
         items.insert(contentsOf: newItems, at: 0)
 
         // Generate local preview thumbnails asynchronously
-        for item in newItems {
-            Task.detached(priority: .utility) {
-                let thumb = StreamingUploadBuilder.generateLocalThumbnail(for: item.fileURL)
-                await MainActor.run {
-                    if let thumb, let idx = self.items.firstIndex(where: { $0.id == item.id }) {
-                        self.items[idx].thumbnail = thumb
-                    }
+        let addThumbnail = { @Sendable (item: UploadQueueItem) in
+            let thumb = StreamingUploadBuilder.generateLocalThumbnail(for: item.fileURL)
+            await MainActor.run {
+                if let thumb, let idx = self.items.firstIndex(where: { $0.id == item.id }) {
+                    self.items[idx].thumbnail = thumb
                 }
             }
+        }
+        if isAutomatic {
+            Task.detached(priority: .background) { for item in newItems { await addThumbnail(item) } }
+        } else {
+            for item in newItems { Task.detached(priority: .utility) { await addThumbnail(item) } }
         }
 
         startPumpIfNeeded()
@@ -517,7 +527,7 @@ final class UploadManager {
     /// The chosen album, or one with the chosen name, created if it doesn't exist.
     private func resolveUploadAlbum() async throws -> String {
         let name = settings.resolvedUploadAlbumName
-        let userId = try await apiClient.fetchCurrentUser().id
+        let userId = if let known = await apiClient.currentCredentials()?.userId { known } else { try await apiClient.fetchCurrentUser().id }
         let editable = try await apiClient.fetchAlbums().filter {
             ["owner", "editor"].contains($0.role(for: userId))
         }
@@ -552,7 +562,8 @@ final class UploadManager {
         isProcessing = true
         hasFailedSinceStart = false
         onRunningChanged?(true, false)
-        pumpTask = Task { @MainActor in
+        // Waiting for something at a higher priority would raise it, so the whole queue runs at this one
+        pumpTask = Task(priority: .utility) { @MainActor in
             var uploadedAny = false
             while true {
                 // Hash & deduplicate queued items in batches

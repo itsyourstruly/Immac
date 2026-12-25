@@ -12,6 +12,12 @@ struct PeopleSectionView: View {
 
     private let columns = [GridItem(.adaptive(minimum: 110, maximum: 140), spacing: 18)]
 
+    init(appState: AppState) {
+        self.appState = appState
+        _selectedPerson = State(initialValue: appState.remembered(\.person) ?? nil)
+        _renameText = State(initialValue: appState.remembered(\.personName) ?? "")
+    }
+
     var body: some View {
         Group {
             if let person = selectedPerson {
@@ -71,8 +77,8 @@ struct PeopleSectionView: View {
                             onCopyAssets: { SharingHelper.copyAssetsToPasteboard($0, apiClient: appState.apiClient, appState: appState) },
                             onShareAssets: { assets, anchor in SharingHelper.shareAssets(assets, anchorView: anchor, apiClient: appState.apiClient, appState: appState) },
                             onDownloadOriginal: { asset in Task { await appState.downloadOriginalWithSavePanel(asset: asset) } },
-                            onAddToAlbum: { _ in appState.showAddToAlbumSheet = true },
-                            onTagAssets: { _ in appState.showTagSheet = true },
+                            onAddToAlbum: { appState.pickAlbums(for: $0) },
+                            onTagAssets: { appState.pickTags(for: $0) },
                             onScrollChanged: { _, _, _, _ in },
                             onLayoutUpdated: { _ in },
                             onMoveTo: appState.moveHandler
@@ -151,6 +157,8 @@ struct PeopleSectionView: View {
                 }
             }
         }
+        .onChange(of: selectedPerson, initial: true) { appState.pageMemory.person = selectedPerson }
+        .onChange(of: renameText, initial: true) { appState.pageMemory.personName = renameText }
         .task(id: selectedPerson?.id) {
             guard let id = selectedPerson?.id else { return }
             await appState.loadAndFollow { changes in
@@ -161,9 +169,13 @@ struct PeopleSectionView: View {
             }
         }
         .task {
-            if let resp = try? await appState.apiClient.fetchPeople(withHidden: false) {
-                appState.people = resp.people
-            }
+            await appState.openList(.people)
+        }
+        .onChange(of: appState.people) { _, people in
+            // Renamed on another device
+            guard let person = selectedPerson, let latest = people.first(where: { $0.id == person.id }), latest != person else { return }
+            if renameText == person.name { renameText = latest.name }
+            selectedPerson = latest
         }
     }
 
@@ -209,9 +221,7 @@ struct PeopleSectionView: View {
         let sources = Array(ids.dropFirst())
         do {
             try await appState.apiClient.mergePeople(targetId: target, sourceIds: sources)
-            if let resp = try? await appState.apiClient.fetchPeople(withHidden: false) {
-                appState.people = resp.people
-            }
+            await appState.loadList(.people)
             isMerging = false
             mergeSelection.removeAll()
             appState.showToast("Merged \(ids.count) people")

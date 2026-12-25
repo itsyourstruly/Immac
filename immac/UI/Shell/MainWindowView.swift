@@ -11,16 +11,37 @@ struct MainWindowView: View {
     @State private var totalContentHeight: CGFloat = 1
     @State private var viewportHeight: CGFloat = 1
     @State private var isGridScrolling: Bool = false
-    @State private var currentLayout: JustifiedGridLayoutResult = .empty
+    /// Not the whole layout: the toolbar's buttons hold on to what this view had, and with it to every photo.
+    @State private var monthMarkers: [LayoutMonthMarker] = []
     @State private var viewerShareAnchor: NSView?
     @State private var showViewOptionsPopover: Bool = false
     @State private var showViewerDownloadPopover: Bool = false
 
+    /// Whether the left sidebar shows when nothing is open on the right. Only the person changes this.
+    @AppStorage(Self.sidebarKey) private var wantsSidebar = true
+    @State private var columns: NavigationSplitViewVisibility = UserDefaults.standard.object(forKey: Self.sidebarKey) as? Bool == false ? .detailOnly : .all
+    @State private var hasSettled = false
+
+    @State private var slide = SidePanelSlide()
+    /// Follows `isSidePanelOpen`, together with the left sidebar, so both move in one animation.
+    @State private var isPanelOpen = false
+    @State private var isPanelMoving = false
+    /// The left sidebar makes room for the panel by moving out of the window as it is, without being closed. Nothing has to
+    /// be laid out again that way, least of all the page with all its photos.
+    @State private var isSidebarAway = false
+    @State private var sidebarWidth: CGFloat = 240
+    /// The panel lies over the page. The open photo keeps clear of it.
+    @State private var viewerInset: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let sidebarKey = "showsLeftSidebar"
+
     var body: some View {
         ZStack {
-            NavigationSplitView {
+            NavigationSplitView(columnVisibility: sidebarVisibility) {
                 SidebarView(appState: appState)
                     .disabled(appState.photoEditor != nil)
+                    .accessibilityHidden(isSidebarAway)
             } detail: {
                 ZStack(alignment: .top) {
                     VStack(spacing: 0) {
@@ -29,20 +50,28 @@ struct MainWindowView: View {
                                 .opacity(appState.isViewerVisible ? 0 : 1)
                                 .allowsHitTesting(!appState.isViewerVisible)
                         }
-                        detailContent
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        Group {
+                            // Without the window, the page and its photos aren't kept
+                            if appState.isWindowOpen { detailContent } else { Color.clear }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
+                    .padding(.trailing, isSidebarAway ? sidebarWidth : 0)
+                    .opacity(isPageCovered ? 0 : 1)
+                    .animation(nil, value: isPageCovered)
 
                     // Custom Apple Photos-style Hero Zoom Media Viewer mounted strictly inside the detail column
                     // so the Liquid Glass sidebar remains visible on the left and tile coordinates match 1:1.
                     if appState.isViewerVisible {
                         HeroMediaViewerOverlay(appState: appState, namespace: viewerNamespace)
+                            .padding(.trailing, viewerInset)
                             .zIndex(50)
                     }
                 }
                 .background(OverlayCoordinateProbe(bridge: appState.gridBridge))
                 .navigationTitle("")
             }
+            .padding(.leading, isSidebarAway ? -sidebarWidth : 0)
             .toolbar(removing: .title)
             .searchable(
                 text: $appState.searchQuery,
@@ -263,7 +292,20 @@ struct MainWindowView: View {
                 }
             )
         )
+        .onChange(of: appState.isWindowOpen) { _, isOpen in
+            if !isOpen { monthMarkers = [] }
+        }
+        .onChange(of: appState.isSidePanelOpen, initial: true) { movePanel() }
+        .onDisappear { slide.remove() }
+        .task {
+            // While the window opens, macOS can bring back how the sidebar was at the last quit. That may have been with
+            // a panel open, and isn't the person's choice.
+            try? await Task.sleep(for: .seconds(1))
+            hasSettled = true
+        }
         .onChange(of: appState.focusSearchTrigger) { _, _ in
+            // The panel lies on the search field
+            guard !appState.isSidePanelOpen else { return }
             appState.isSearchActive = true
         }
         .onChange(of: appState.selectedSection) { _, newSection in
@@ -291,13 +333,88 @@ struct MainWindowView: View {
         } message: { _ in
             Text("Immich removes locked items from every album. Moving them back later doesn't restore those albums.")
         }
-        .sheet(isPresented: $appState.showAddToAlbumSheet) {
-            AddToAlbumPickerSheet(appState: appState, assetIds: Array(appState.selectedAssetIds))
+        .sheet(item: $appState.albumPicker) { picked in
+            AlbumPickerSheet(appState: appState, assetIds: picked.assetIds)
         }
-        .sheet(isPresented: $appState.showTagSheet) {
-            TagPickerSheet(appState: appState, assetIds: Array(appState.selectedAssetIds))
+        .sheet(item: $appState.tagPicker) { picked in
+            TagPickerSheet(appState: appState, assetIds: picked.assetIds)
         }
         .frame(minWidth: 920, minHeight: 600)
+    }
+
+    // MARK: - Sidebars
+
+    private var sidebarVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding { columns } set: { newValue in
+            guard newValue != columns, hasSettled else { return }
+            columns = newValue
+            if isSidebarAway {
+                // Asked for by hand, next to the panel. macOS takes it for open, and closed it.
+                bringSidebarBack()
+            } else {
+                wantsSidebar = newValue != .detailOnly
+                if isPanelOpen { slide.leftSidebarChanged(to: newValue == .detailOnly ? 0 : sidebarWidth) }
+            }
+        }
+    }
+
+    /// The open photo hides the page completely, unless it is being pulled down.
+    private var isPageCovered: Bool {
+        (isPanelOpen || isPanelMoving) && appState.heroPhase == .open && !appState.isViewerPulled
+    }
+
+    private func movePanel() {
+        Task {
+            // While the window opens, its views may not be there yet
+            for _ in 0..<80 where appState.gridBridge.overlayContainerView?.window == nil { try? await Task.sleep(for: .milliseconds(25)) }
+            guard let page = appState.gridBridge.overlayContainerView, let window = page.window else { return }
+            let isOpen = appState.isSidePanelOpen
+            guard isOpen != isPanelOpen else {
+                if !isOpen { SidePanelSlide.showSearch(in: window) }
+                return
+            }
+            let sidebar = SidePanelSlide.leftSidebar(besides: page)
+            if !isSidebarAway, let sidebar, sidebar.width > 0 { sidebarWidth = sidebar.width }
+            // The left sidebar goes as the right one comes, or the other way around
+            let goesAway = isOpen && !isSidebarAway && sidebar?.isShown == true, comesBack = !isOpen && isSidebarAway
+            let shift = goesAway ? sidebarWidth : comesBack ? -sidebarWidth : 0
+            if isOpen {
+                appState.gridBridge.sidePanelView = slide.prepare(
+                    SidePanel(appState: appState, onDrop: handleDrop), width: SidePanel.width(besides: sidebarWidth), besides: page
+                ) { width, isDone in
+                    viewerInset = width
+                    if isDone { SidePanel.save(width: width) }
+                }
+            }
+            let isAnimated = !reduceMotion && window.isVisible
+            slide.move(open: isOpen, shift: shift, besides: page, isAnimated: isAnimated) {
+                withoutAnimation {
+                    isPanelOpen = isOpen
+                    isPanelMoving = true
+                    if goesAway { isSidebarAway = true }
+                    if comesBack { isSidebarAway = false }
+                    // The photo is still where it was
+                    viewerInset += shift
+                }
+            } onEnd: {
+                isPanelMoving = false
+            }
+            withAnimation(isAnimated ? SidePanelSlide.animation : nil) { viewerInset = isOpen ? slide.width : 0 }
+        }
+    }
+
+    private func bringSidebarBack() {
+        Task {
+            withoutAnimation { isSidebarAway = false }
+            slide.leftSidebarChanged(to: sidebarWidth)
+            withAnimation(reduceMotion ? nil : .default) { columns = .all }
+        }
+    }
+
+    private func withoutAnimation(_ change: () -> Void) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction, change)
     }
 
     @ViewBuilder
@@ -384,12 +501,8 @@ struct MainWindowView: View {
                     onDownloadOriginal: { asset in
                         Task { await appState.downloadOriginalWithSavePanel(asset: asset) }
                     },
-                    onAddToAlbum: { _ in
-                        appState.showAddToAlbumSheet = true
-                    },
-                    onTagAssets: { _ in
-                        appState.showTagSheet = true
-                    },
+                    onAddToAlbum: { appState.pickAlbums(for: $0) },
+                    onTagAssets: { appState.pickTags(for: $0) },
                     onScrollChanged: { y, total, vp, scrolling in
                         scrollY = y
                         totalContentHeight = total
@@ -400,7 +513,7 @@ struct MainWindowView: View {
                         }
                     },
                     onLayoutUpdated: { result in
-                        currentLayout = result
+                        monthMarkers = result.monthMarkers
                         totalContentHeight = result.totalHeight
                     },
                     dragExportProvider: { asset in
@@ -410,7 +523,7 @@ struct MainWindowView: View {
                 )
 
                 DateScrollbarOverlay(
-                    monthMarkers: currentLayout.monthMarkers,
+                    monthMarkers: monthMarkers,
                     totalHeight: totalContentHeight,
                     viewportHeight: viewportHeight,
                     currentScrollY: $scrollY,
@@ -428,12 +541,14 @@ struct MainWindowView: View {
                     canDelete: appState.capabilities.canDelete,
                     canUpdate: appState.capabilities.canUpdate,
                     canDownload: appState.capabilities.canDownload,
+                    canAddToAlbum: appState.capabilities.canAddToAlbums,
+                    canTag: appState.capabilities.canTag,
                     onFavorite: {
                         let selected = assets.filter { appState.selectedAssetIds.contains($0.id) }
                         Task { await appState.toggleFavorite(selected) }
                     },
-                    onAddToAlbum: { appState.showAddToAlbumSheet = true },
-                    onTag: { appState.showTagSheet = true },
+                    onAddToAlbum: { appState.pickAlbums(for: appState.selectedAssetIds) },
+                    onTag: { appState.pickTags(for: appState.selectedAssetIds) },
                     onDownloadArchive: {
                         Task { await appState.downloadArchiveWithSavePanel(assetIds: Array(appState.selectedAssetIds)) }
                     },
@@ -667,6 +782,63 @@ struct DownloadFormatPopover: View {
         }
         .padding(6)
         .frame(width: 148)
+    }
+}
+
+// MARK: - Sidebar on the right
+
+/// Info about the open photo, or the tools to edit it.
+private struct SidePanel: View {
+    let appState: AppState
+    let onDrop: ([NSItemProvider]) -> Bool
+
+    private enum Content {
+        case info(AssetRecord), edit(PhotoEditSession)
+
+        var id: String {
+            switch self {
+            case let .info(asset): "info \(asset.id)"
+            case let .edit(session): "edit \(ObjectIdentifier(session).hashValue)"
+            }
+        }
+    }
+
+    /// Stays in the panel while it slides away.
+    @State private var last: Content?
+
+    private static let widthKey = "sidePanelWidth"
+
+    /// As wide as the left sidebar, until the person drags it to another width.
+    static func width(besides sidebar: CGFloat) -> CGFloat {
+        let width = UserDefaults.standard.double(forKey: widthKey), range = SidePanelSlide.widths
+        return range.contains(width) ? width : min(max(sidebar, range.lowerBound), range.upperBound)
+    }
+
+    static func save(width: CGFloat) { UserDefaults.standard.set(Double(width), forKey: widthKey) }
+
+    private var current: Content? {
+        if let session = appState.photoEditor { return .edit(session) }
+        guard appState.showInspector, let asset = appState.currentViewerAsset else { return nil }
+        return .info(asset)
+    }
+
+    var body: some View {
+        Group {
+            switch current ?? last {
+            case let .info(asset): AssetInfoInspectorView(asset: asset, appState: appState)
+            case let .edit(session): PhotoEditSidebar(session: session, appState: appState)
+            case nil: Color.clear
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .allowsHitTesting(current != nil)
+        .onDrop(
+            of: [.fileURL],
+            delegate: WindowFileDropDelegate(dropState: appState.dropState, canUpload: appState.capabilities.canUpload, onDroppedProviders: onDrop)
+        )
+        .onChange(of: current?.id, initial: true) {
+            if let current { last = current }
+        }
     }
 }
 

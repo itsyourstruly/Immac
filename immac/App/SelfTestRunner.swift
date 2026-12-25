@@ -6,6 +6,29 @@ import ImageIO
 import UniformTypeIdentifiers
 
 enum SelfTestRunner {
+    /// Runs without the Dock, the menu bar or the app itself, and ends in any case.
+    @MainActor
+    static func runAndExit() -> Never {
+        // Read when macOS gets to know the process. Setting only the activation policy would be too late,
+        // and the icon would show up in the Dock for a moment.
+        (CFBundleGetInfoDictionary(CFBundleGetMainBundle()) as NSDictionary as? NSMutableDictionary)?["LSBackgroundOnly"] = "1"
+        NSApplication.shared.setActivationPolicy(.prohibited)
+
+        let arguments = CommandLine.arguments
+        let limit = arguments.firstIndex(of: "--timeout").flatMap { arguments.indices.contains($0 + 1) ? Double(arguments[$0 + 1]) : nil } ?? 300
+        Thread.detachNewThread {
+            Thread.sleep(forTimeInterval: limit)
+            print("SELF-TEST FAILURES: not done after \(Int(limit)) seconds")
+            fflush(stdout)
+            _exit(2)
+        }
+
+        var exitCode: Int32?
+        Task { exitCode = await run() }
+        while exitCode == nil { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01)) }
+        exit(exitCode ?? 1)
+    }
+
     @MainActor
     static func run() async -> Int32 {
         var failures: [String] = []
@@ -27,6 +50,9 @@ enum SelfTestRunner {
             await AssetRemovalSelfTest.run(part, check: check)
         }
 
+        if only == nil || only == "editing" { await EditingSelfTest.run(check: check) }
+        if only == nil || only == "popup" { await DropPopupSelfTest.run(check: check) }
+
         if only == nil || only == "transfers" { await TransferSelfTest.run(check: check) }
 
         if failures.isEmpty {
@@ -38,8 +64,105 @@ enum SelfTestRunner {
         }
     }
 
+    /// Watches a real folder through everything that can happen to it.
+    @MainActor
+    private static func checkWatching(in parent: URL, check: (Bool, String) -> Void) async {
+        let root = parent.appendingPathComponent("camera", isDirectory: true), fm = FileManager.default
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        try? Data("old".utf8).write(to: root.appendingPathComponent("old.jpg"))
+        guard let bookmark = try? root.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) else {
+            return check(false, "A watched folder can be bookmarked")
+        }
+        let folder = WatchedFolder(id: UUID(), path: root.path, bookmark: bookmark)
+        defer { if let url = WatchedFolderRecord.fileURL(for: folder.id) { try? fm.removeItem(at: url) } }
+        var found: [String] = [], missing: Set<UUID> = [], latest = folder
+        let watcher = WatchedFolders(onNewMediaDetected: { found += $0.map(\.lastPathComponent) }, onMissingChanged: { missing = $0 }, onFolderChanged: { latest = $0 })
+        func wait(_ seconds: Double = 8, _ isDone: () -> Bool) async {
+            let end = Date() + seconds
+            while !isDone(), Date() < end { try? await Task.sleep(for: .milliseconds(50)) }
+        }
+        watcher.update([folder], catchUp: true, uploadExisting: [folder.id: false])
+        try? await Task.sleep(for: .seconds(1))
+
+        // One file is written slowly, and one comes inside a folder moved here
+        let slow = root.appendingPathComponent("slow.jpg")
+        try? Data("0".utf8).write(to: slow)
+        let outside = parent.appendingPathComponent("outside", isDirectory: true)
+        try? fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        for name in ["moved.jpg", ".hidden.jpg", "note.txt"] { try? Data("new".utf8).write(to: outside.appendingPathComponent(name)) }
+        try? fm.moveItem(at: outside, to: root.appendingPathComponent("inside"))
+        var wasEarly = false
+        for step in 1...4 {
+            try? await Task.sleep(for: .seconds(1))
+            wasEarly = wasEarly || found.contains("slow.jpg")
+            if let handle = try? FileHandle(forWritingTo: slow) { handle.seekToEndOfFile(); handle.write(Data("\(step)".utf8)); try? handle.close() }
+        }
+        await wait { found.contains("slow.jpg") }
+        check(!wasEarly && found.sorted() == ["moved.jpg", "slow.jpg"], "New files are found once, when they are complete, also inside folders moved here (\(found.sorted()))")
+
+        for path in ["slow.jpg", "inside/moved.jpg"] { watcher.markHandled(root.appendingPathComponent(path).standardizedFileURL) }
+
+        // Renamed, then deleted, then put back
+        let renamed = parent.appendingPathComponent("renamed camera", isDirectory: true)
+        try? fm.moveItem(at: root, to: renamed)
+        await wait { latest.path.hasSuffix("renamed camera") }
+        check(latest.path.hasSuffix("renamed camera") && missing.isEmpty, "A renamed folder is followed")
+        found = []
+        try? Data("after".utf8).write(to: renamed.appendingPathComponent("after.jpg"))
+        await wait { !found.isEmpty }
+        check(found == ["after.jpg"], "and only what is new there is uploaded (\(found))")
+        let away = parent.appendingPathComponent("away"), oldBookmark = latest.bookmark
+        try? fm.copyItem(at: renamed, to: away)
+        try? fm.removeItem(at: renamed)
+        await wait { missing == [folder.id] }
+        let wasMissing = missing == [folder.id]
+        found = []
+        try? Data("meanwhile".utf8).write(to: away.appendingPathComponent("meanwhile.jpg"))
+        try? fm.moveItem(at: away, to: renamed)
+        await wait { missing.isEmpty && !found.isEmpty }
+        check(wasMissing && missing.isEmpty, "A deleted folder is missing until it is put back")
+        check(latest.bookmark != oldBookmark, "The access to a folder that came back is renewed")
+        check(found.contains("meanwhile.jpg") && !found.contains("slow.jpg"), "and what was added meanwhile is uploaded (\(found.sorted()))")
+        watcher.stopAll()
+    }
+
     @MainActor
     private static func runCore(check: (Bool, String) -> Void) async {
+        // Command-A belongs to the text while typing
+        do {
+            func window() -> NSWindow {
+                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                return window
+            }
+            let grid = window(), other = window(), field = NSTextField(frame: NSRect(x: 0, y: 0, width: 100, height: 22))
+            grid.contentView?.addSubview(field)
+            let withoutText = AppState.selectsPhotos(in: grid, gridWindow: grid), elsewhere = AppState.selectsPhotos(in: other, gridWindow: grid)
+            grid.makeFirstResponder(field)
+            check(withoutText && !elsewhere && !AppState.selectsPhotos(in: grid, gridWindow: grid),
+                  "Command-A selects photos only when no text field has the focus")
+        }
+        // The days a search is limited to
+        do {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = TimeZone(identifier: "Europe/Berlin")!
+            func day(_ year: Int, _ month: Int, _ day: Int, hour: Int = 0) -> Date {
+                calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour))!
+            }
+            var range = DateRangeDraft(calendar: calendar, today: day(2026, 12, 24, hour: 15))
+            check(range.moments.after == nil && range.moments.before == nil, "A date range starts open at both ends")
+            range.choose(day(2026, 10, 25, hour: 9), as: .to)
+            check(range.moments.after == nil && range.moments.before == day(2026, 10, 26).addingTimeInterval(-0.001),
+                  "The last day counts to its end, also when the clocks change")
+            range.choose(day(2026, 11, 2), as: .from)
+            let moved = range.to == day(2026, 11, 2)
+            range.choose(day(2025, 1, 5), as: .to)
+            check(moved && range.from == day(2025, 1, 5), "Going past the other end moves that one along")
+            range.choose(day(2027, 1, 1), as: .to)
+            check(range.to == day(2026, 12, 24) && range.date(day(2026, 3, 31), movedTo: 2, of: 2024) == day(2024, 2, 29)
+                    && range.date(day(2025, 12, 31), movedTo: 12, of: 2026) == day(2026, 12, 24),
+                  "Another month keeps the day where it can, and nothing goes past today")
+        }
         // Phase 1: URL Normalization
         do {
             let u1 = try ImmichAPIClient.normalizeServerURL("photos.example.com/")
@@ -267,9 +390,27 @@ enum SelfTestRunner {
                 let afterBytes = await cache.diskUsageBytes()
                 check(beforeBytes > 0 && afterBytes < beforeBytes, "Disk cache LRU eviction reduces bytes (\(beforeBytes) -> \(afterBytes))")
 
+                await checkViewerImages(png, in: cacheDir, check: check)
+
                 await cache.purgeMemoryCache()
                 await cache.clearAllCaches()
                 check(await cache.diskUsageBytes() == 0, "Clear cache removes all disk files")
+
+                // The size is counted once, then kept up to date without reading the folder again
+                let countedDir = tempDBDir.appendingPathComponent("cache-counted", isDirectory: true)
+                let first = ImageCacheManager(api: ImmichAPIClient(), directoryOverride: countedDir)
+                for idx in 0..<3 { await first.storeRawData(png, assetId: "k-\(idx)", variant: .thumbnail, thumbhash: nil) }
+                let counted = ImageCacheManager(api: ImmichAPIClient(), directoryOverride: countedDir, maxDiskGB: 0.1)
+                for idx in 2..<6 { await counted.storeRawData(png + png, assetId: "k-\(idx)", variant: .thumbnail, thumbhash: nil) }
+                for _ in 0..<100 where await counted.countedDiskBytes == nil { try? await Task.sleep(for: .milliseconds(20)) }
+                await counted.storeRawData(png, assetId: "k-5", variant: .thumbnail, thumbhash: nil)
+                let onDisk = await counted.diskUsageBytes()
+                check(await counted.countedDiskBytes == onDisk && onDisk == Int64(png.count * 9), "The cache size stays right while files are added and replaced")
+                let large = Data(count: 30_000_000)
+                for idx in 0..<4 { await counted.storeRawData(large, assetId: "big-\(idx)", variant: .preview, thumbhash: nil) }
+                await counted.trimmingEnded()
+                let trimmed = await counted.diskUsageBytes()
+                check(await counted.countedDiskBytes == trimmed && trimmed <= 107_374_182 && trimmed >= 60_000_000, "A cache over its limit is trimmed by itself")
             }
         }
 
@@ -487,12 +628,13 @@ enum SelfTestRunner {
             // The bookmark leads nowhere, like that of a deleted folder
             var missingFolders: Set<UUID> = []
             let lostFolder = WatchedFolder(id: UUID(), path: watched.path, bookmark: Data())
-            let watcher = WatchedFolders(onNewMediaDetected: { _ in }, onMissingChanged: { missingFolders = $0 }, onMoved: { _, _ in })
+            let watcher = WatchedFolders(onNewMediaDetected: { _ in }, onMissingChanged: { missingFolders = $0 }, onFolderChanged: { _ in })
             watcher.update([lostFolder], catchUp: true)
             check(missingFolders == [lostFolder.id], "A watched folder that is gone is reported as missing")
             watcher.update([], catchUp: true)
             check(missingFolders.isEmpty, "Removing a missing watched folder clears it")
             watcher.stopAll()
+            await checkWatching(in: tempDBDir, check: check)
 
             var savedOrder = [SidebarItem(.trash), SidebarItem(.library), SidebarItem(.trash)]
             savedOrder[1].isEnabled = false
@@ -524,6 +666,22 @@ enum SelfTestRunner {
             check(DropPopupLayout.beside(cursor: CGPoint(x: 1435, y: 400), side: .right, in: area).x < 1435 - DropPopupLayout.diameter / 2,
                   "Upload popup switches sides when there is no room")
 
+            // Following a drag
+            check(abs(DropPopupPace.looks.reduce(0, +) - 2) < 0.01 && DropPopupPace.looks == DropPopupPace.looks.sorted(), "A drag without media is looked at for about two seconds")
+            func pause(_ shown: Bool, _ trigger: DropPopupTrigger, _ distance: CGFloat, _ reported: Bool = false) -> Double {
+                DropPopupPace.pause(isShown: shown, trigger: trigger, distance: distance, isReleaseReported: reported)
+            }
+            check(pause(false, .approaching, 600) == 0.5 && pause(false, .approaching, 100) == 0.2 && pause(false, .approaching, .infinity) == 0.5,
+                  "Looking for the cursor speeds up near a place that brings up the popup")
+            check(pause(true, .immediately, 0, true) == 1 && pause(true, .immediately, 0) <= 0.25 && pause(true, .approaching, 0) <= 0.25,
+                  "A popup on screen notices the release soon")
+            let icon = CGPoint(x: 1200, y: 820)
+            check(DropPopupLayout.distanceToTrigger(from: CGPoint(x: 1200, y: 400), spots: [icon], edgesOf: nil) == 260
+                && DropPopupLayout.distanceToTrigger(from: CGPoint(x: 1200, y: 700), spots: [icon], edgesOf: nil) == 0
+                && DropPopupLayout.distanceToTrigger(from: CGPoint(x: 700, y: 400), spots: [icon], edgesOf: area) == 300
+                && DropPopupLayout.distanceToTrigger(from: middle, spots: [], edgesOf: nil) == .infinity,
+                  "The distance to the popup is measured from the icon and the edges in use")
+
             // Placing the popup
             var placed = DropPopupPosition()
             check(placed.center(display: "A", area: area) == CGPoint(x: 720, y: 430), "The upload popup is placed in the center at first")
@@ -542,6 +700,58 @@ enum SelfTestRunner {
                     && places.center(display: "A", area: area) == corner && places.center(display: "gone", area: area) == restoredPlace,
                 "Each display keeps its place, and a new one uses the latest"
             )
+
+            // What macOS reports about watched folders
+            func change(_ path: String, _ flags: Int...) -> FolderEvents.Change.Kind? {
+                FolderEvents.change(at: path, flags: UInt32(flags.reduce(0, |)), root: "/a/b")?.kind
+            }
+            let isFile = kFSEventStreamEventFlagItemIsFile, isDir = kFSEventStreamEventFlagItemIsDir
+            let created = kFSEventStreamEventFlagItemCreated, removed = kFSEventStreamEventFlagItemRemoved
+            check(change("/a/b/x.jpg", created, isFile) == .file && change("/a/b/c", created, isDir) == .folder
+                && change("/a/b/c", removed, isDir) == nil && change("/a/b/.x/y.jpg", created, isFile) == nil
+                && change("/a/b", kFSEventStreamEventFlagRootChanged) == .root && change("/a/b", removed, isDir) == .root
+                && change("/a/b/c", kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagKernelDropped) == .unknown,
+                  "Reports about files, folders, lost folders and dropped reports are told apart")
+
+            // When to sync
+            let now = Date()
+            func after(_ seconds: Double) -> Date { now + seconds }
+            var pace = SyncPace()
+            let firstWait = pace.wait(at: now, isInHurry: false)
+            pace.syncEnded(at: now)
+            check(firstWait == 0.3 && abs(pace.wait(at: after(1), isInHurry: false) - 4) < 0.001 && abs(pace.wait(at: after(0.5), isInHurry: true) - 1) < 0.001
+                && pace.wait(at: after(60), isInHurry: false) == 0.3, "The first change syncs at once, and those that follow wait for each other")
+
+            var delay = ReconnectDelay()
+            let delays = (0..<7).map { _ in delay.take() }
+            delay.reset()
+            check(delays == [2, 4, 8, 16, 32, 60, 60] && delay.take() == 2, "Attempts to reconnect are further and further apart")
+
+            var catchUp = CatchUp()
+            catchUp.connected(at: now)
+            let asksOnConnect = catchUp.ask(at: now)
+            catchUp.syncStarted(at: after(0.3))
+            let isBeingFetched = catchUp.isBeingFetched
+            catchUp.syncEnded(startedAt: after(0.3), succeeded: true)
+            check(asksOnConnect && isBeingFetched && !catchUp.isOwed && !catchUp.ask(at: after(5)), "Waking, reconnecting and unlocking lead to one sync")
+            check(catchUp.ask(at: after(60)), "Unlocking later syncs again")
+            catchUp.syncStarted(at: after(61))
+            catchUp.disconnected()
+            catchUp.connected(at: after(62))
+            let asksAgain = catchUp.ask(at: after(62))
+            catchUp.syncEnded(startedAt: after(61), succeeded: true)
+            check(asksAgain && catchUp.isOwed, "A sync from before the connection came back doesn't count, however recent")
+            catchUp.syncStarted(at: after(63))
+            catchUp.syncEnded(startedAt: after(63), succeeded: false)
+            check(catchUp.isOwed && catchUp.ask(at: after(64)), "A failed catch-up is still due")
+
+            // The realtime connection
+            typealias Client = ImmichWebSocketClient
+            check(Client.silenceLimit(fromOpenPacket: "0{\"sid\":\"x\",\"pingInterval\":10000,\"pingTimeout\":5000}") == .seconds(15)
+                && Client.silenceLimit(fromOpenPacket: "0{}") == .seconds(45), "The server says how long it may stay silent")
+            check(Client.needsSync(event: "42[\"on_album_update\",\"id\"]") && Client.needsSync(event: "42[\"on_notification\",{\"type\":\"AlbumInvite\"}]")
+                && !Client.needsSync(event: "42[\"on_notification\",{\"type\":\"JobFailed\"}]") && !Client.needsSync(event: "42[\"on_config_update\"]"),
+                  "Changes to photos and albums lead to a sync, other events don't")
 
             for _ in 0..<20 {
                 let motion = SyncIcon.Motion.random()
@@ -596,10 +806,10 @@ enum SelfTestRunner {
             )
             // Drawn away from the main thread, as the system may do
             let looks = await Task.detached {
-                let looks = (steps[0]...MenuBarIcon.fillSteps).map(MenuBarIcon.Look.filling) + [.idle, .dropTarget, .done, .failed, .disconnected, .missingFolder]
+                let looks = (steps[0]...MenuBarIcon.fillSteps).map(MenuBarIcon.Look.filling) + [.idle, .dropTarget, .done, .failed, .disconnected, .missingFolder, .updated]
                 return looks.map { Self.pixels(of: MenuBarIcon(look: $0).image()) }
             }.value
-            let lightAndDark = [MenuBarIcon.Look.filling(9), .done, .failed, .disconnected, .missingFolder].allSatisfy {
+            let lightAndDark = [MenuBarIcon.Look.filling(9), .done, .failed, .disconnected, .missingFolder, .updated].allSatisfy {
                 Self.pixels(of: MenuBarIcon(look: $0).image()) != Self.pixels(of: MenuBarIcon(look: $0, isDark: true).image())
             }
             check(Set(looks).count == looks.count && lightAndDark, "Every state of the menu bar icon looks different, and follows a light or dark menu bar")
@@ -836,7 +1046,7 @@ enum SelfTestRunner {
 
             var turned = PhotoEdit()
             turned.turnClockwise()
-            let output = try PhotoExporter.export(png as Data, edit: turned, fileName: "test.png")
+            let output = try await PhotoExporter.export(png as Data, edit: turned, fileName: "test.png")
             let bitmap = NSBitmapImageRep(data: output.data)
             let topRight = bitmap?.colorAt(x: 15, y: 3), topLeft = bitmap?.colorAt(x: 4, y: 3)
             check(bitmap?.pixelsWide == 20 && bitmap?.pixelsHigh == 40, "A quarter turn swaps the exported photo's sides")
@@ -846,7 +1056,7 @@ enum SelfTestRunner {
             var gray = PhotoEdit()
             gray.color.filter = .mono
             gray.vertical = 20
-            let grayBitmap = NSBitmapImageRep(data: try PhotoExporter.export(png as Data, edit: gray, fileName: "test.png").data)
+            let grayBitmap = NSBitmapImageRep(data: try await PhotoExporter.export(png as Data, edit: gray, fileName: "test.png").data)
             let pixel = grayBitmap?.colorAt(x: 30, y: 15), edge = grayBitmap?.colorAt(x: 39, y: 0)
             check(
                 grayBitmap?.pixelsWide == 40 && abs((pixel?.redComponent ?? 0) - (pixel?.blueComponent ?? 1)) < 0.03 && (edge?.alphaComponent ?? 0) > 0.99,
@@ -862,7 +1072,7 @@ enum SelfTestRunner {
             ) ?? Data()
             var vivid = PhotoEdit()
             vivid.color[.saturation] = 10
-            let hdrOutput = CIImage(data: try PhotoExporter.export(hdrFile, edit: vivid, fileName: "hdr.heic").data, options: [.expandToHDR: true])
+            let hdrOutput = CIImage(data: try await PhotoExporter.export(hdrFile, edit: vivid, fileName: "hdr.heic").data, options: [.expandToHDR: true])
             let light = hdrOutput.map(Self.middlePixel) ?? .zero
             check((hdrOutput?.contentHeadroom ?? 0) > 2 && light.x > 2.5 && light.x > light.z * 2, "Color changes keep HDR highlights and their color (\(light))")
         } catch {
@@ -894,7 +1104,64 @@ enum SelfTestRunner {
         return context.data.map { Data(bytes: $0, count: width * height * 4) } ?? Data()
     }
 
-    private static func makeSyntheticPNGData(width: Int, height: Int) -> Data? {
+    /// Which picture the viewer shows first, and how large it gets.
+    @MainActor private static func checkViewerImages(_ png: Data, in directory: URL, check: (Bool, String) -> Void) async {
+        let cache = ImageCacheManager(api: ImmichAPIClient(), directoryOverride: directory), bridge = GridGeometryBridge()
+        func photo(_ id: String) -> AssetRecord {
+            AssetRecord(id: id, ownerId: "me", localDateTime: "2026-05-01T12:00:00.000Z", width: 800, height: 600, thumbhash: "1QcSHQRnh493V4dIh4eXh1h4kJUI")
+        }
+        func side(_ image: NSImage?) -> Int { image.map(ViewerPixels.longestSide) ?? 0 }
+
+        for id in ["shown", "stored"] { await cache.storeRawData(png, assetId: id, variant: .thumbnail, thumbhash: photo(id).thumbhash) }
+        let tile = NSImage(size: NSSize(width: 320, height: 240))
+        bridge.thumbnailProvider = { $0.id == "shown" ? tile : nil }
+        let images = ViewerImages(cache: cache, bridge: bridge)
+        let shown = images.immediate(for: photo("shown")), stored = images.immediate(for: photo("stored")), unknown = images.immediate(for: photo("unknown"))
+        check(shown.image === tile && shown.quality == 1, "A photo opens with the picture its tile shows, also when the cache no longer has it")
+        check(stored.quality == 1 && side(stored.image) == 640, "Without a tile, a photo opens with the thumbnail on disk (\(side(stored.image)))")
+        check(unknown.quality == 0 && unknown.image != nil, "The blurred placeholder is only for photos without any thumbnail")
+
+        for id in ["shown", "stored"] { await cache.storeRawData(png, assetId: id, variant: .preview, thumbhash: photo(id).thumbhash) }
+        let small = await images.loadPreview(for: photo("shown"), pixels: 400), again = await images.loadPreview(for: photo("shown"), pixels: 300)
+        let larger = await images.loadPreview(for: photo("shown"), pixels: 1600), whole = await images.loadPreview(for: photo("shown"), pixels: 4000)
+        check(side(small) == 400 && small === again && side(larger) == 800 && larger === whole, "The preview is loaded again only when a larger one is needed and there is one")
+        check(images.immediate(for: photo("shown")).quality == 2, "A loaded preview is shown right away")
+        _ = await images.loadPreview(for: photo("stored"), pixels: 400)
+        images.keep(only: [photo("stored")])
+        try? await Task.sleep(for: .milliseconds(900))
+        check(whole?.representations.isEmpty == true && !(images.immediate(for: photo("stored")).image?.representations.isEmpty ?? true),
+              "and their pixels are freed, whoever still holds the picture")
+        check(images.immediate(for: photo("shown")).quality == 1 && images.immediate(for: photo("stored")).quality == 2, "Photos that are no longer next to the one on screen leave memory")
+
+        let photoSize = CGSize(width: 8064, height: 6048), window = CGSize(width: 1200, height: 900)
+        let fit = ViewerPixels.needed(for: photoSize, filling: window, scale: 2), zoomed = ViewerPixels.needed(for: photoSize, filling: window, zoom: 2.5, scale: 2)
+        check(fit == 2400 && ViewerPixels.atFitSize(fit) == 2816 && ViewerPixels.atFitSize(100) == ViewerPixels.smallest, "A photo gets the pixels of the window and screen, with a little to spare")
+        check(zoomed == 6000 && ViewerPixels.original(zoomedTo: 3000) == 4096 && ViewerPixels.original(zoomedTo: zoomed) == 6144
+              && ViewerPixels.original(zoomedTo: 7000) == ViewerPixels.largest, "The original is as large as the zoom asks for")
+        check(ViewerPixels.needed(for: CGSize(width: 10000, height: 1000), filling: CGSize(width: 1000, height: 200), scale: 1) == 2000, "A panorama counts with the part that is cut off")
+
+        if let decoded = ImageDecoder.decodeDownsampledImage(data: png, maxPixelSize: 800), let sRGB = CGColorSpace(name: CGColorSpace.sRGB) {
+            let matched = ImageDecoder.matched(to: sRGB, decoded)
+            func color(_ image: NSImage, _ x: Int, _ y: Int) -> NSColor? {
+                image.cgImage(forProposedRect: nil, context: nil, hints: nil).flatMap { NSBitmapImageRep(cgImage: $0).colorAt(x: x, y: y)?.usingColorSpace(.sRGB) }
+            }
+            let isSame = [(10, 10), (400, 300), (790, 590)].allSatisfy { x, y in
+                guard let a = color(decoded, x, y), let b = color(matched, x, y) else { return false }
+                return max(abs(a.redComponent - b.redComponent), abs(a.greenComponent - b.greenComponent), abs(a.blueComponent - b.blueComponent)) < 0.02
+            }
+            check(matched !== decoded && matched.size == decoded.size && isSame, "The picture for the screen has the same size and colors")
+        }
+
+        let memory = MemoryImageCache(costLimitBytes: 40 * 250 * 188 * 4)
+        for index in 0..<30 {
+            guard let image = ImageDecoder.decodeDownsampledImage(data: png, maxPixelSize: 250) else { break }
+            memory.set(image, forKey: "\(index) small", of: "\(index)")
+        }
+        let kept = (0..<30).count { memory.latest(of: "\($0)") != nil }
+        check(kept == 30, "Thumbnails count with their real size, so those that fit stay in memory (\(kept) of 30)")
+    }
+
+    static func makeSyntheticPNGData(width: Int, height: Int) -> Data? {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil,

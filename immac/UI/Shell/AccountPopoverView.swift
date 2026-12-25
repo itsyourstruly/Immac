@@ -101,6 +101,7 @@ struct AccountPopoverView: View {
         }
         .padding(14)
         .frame(width: 280)
+        .task { await appState.loadServerVersion() }
     }
 
     private var initials: String {

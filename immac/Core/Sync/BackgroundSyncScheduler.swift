@@ -16,7 +16,7 @@ final class BackgroundSyncScheduler {
 
     init(onTriggerSync: @escaping @MainActor () -> Void) {
         self.onTriggerSync = onTriggerSync
-        monitor.pathUpdateHandler = { [weak self] path in
+        monitor.pathUpdateHandler = { @Sendable [weak self] path in
             let constrained = path.isConstrained
             let expensive = path.isExpensive
             let satisfied = (path.status == .satisfied)
@@ -45,10 +45,11 @@ final class BackgroundSyncScheduler {
         let activity = NSBackgroundActivityScheduler(identifier: "amo.immac.background-sync")
         activity.repeats = true
         activity.interval = clamped * 60.0
-        activity.tolerance = min(120.0, clamped * 15.0)
+        // Lets macOS run it together with other work
+        activity.tolerance = clamped * 60.0 * 0.2
         activity.qualityOfService = .utility
 
-        activity.schedule { [weak self] completion in
+        activity.schedule { @Sendable [weak self] completion in
             Task { @MainActor in
                 guard let self else {
                     completion(.finished)

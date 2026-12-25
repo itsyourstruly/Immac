@@ -10,6 +10,7 @@ enum TransferSelfTest {
         checkRuns(check)
         checkLines(check)
         checkSyncActivity(check)
+        checkNews(check)
         await checkApp(check)
     }
 
@@ -275,6 +276,27 @@ enum TransferSelfTest {
 
     // MARK: - The app
 
+    private static func checkNews(_ check: (Bool, String) -> Void) {
+        /// When the icon appears and goes, for news at these moments.
+        func shown(_ times: [Double], canShow: Bool = true) -> [ClosedRange<Double>] {
+            var news = LibraryNews(), ranges: [ClosedRange<Double>] = []
+            let start = Date()
+            for time in times {
+                if let last = ranges.last, last.upperBound <= time { news.end() }
+                let wasShown = news.isShown
+                news.arrive(at: start + time, canShow: canShow)
+                guard news.isShown else { continue }
+                let from = wasShown ? ranges.removeLast().lowerBound : time
+                ranges.append(from...(time + LibraryNews.showTime))
+            }
+            return ranges
+        }
+        check(shown([0]) == [0...3] && shown([0, 1, 2.5, 5]) == [0...8], "News shows for three seconds, and stays while more arrives")
+        check(shown([0, 5.6, 11.2, 16.8]) == [0...3] && shown([0, 5.6, 20]) == [0...3, 20...23], "A long row of changes shows it once, and later ones again")
+        check(shown([0, 1], canShow: false).isEmpty, "Something more important hides it")
+        check(LibraryNews.restTime > SyncPace.gap(isInHurry: false) + 1, "The pause between syncs doesn't end a row")
+    }
+
     private static func checkApp(_ check: (Bool, String) -> Void) async {
         _ = NSApplication.shared // Sets up the run loop for menus
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("immac-selftest-\(UUID().uuidString)", isDirectory: true)
@@ -410,6 +432,18 @@ enum TransferSelfTest {
         check(hidesQuick && app.downloads.parts.count == 1, "Sharing and copying only show when they take long")
         await wait(seconds: 5) { controller.status == .idle }
 
+        // A sync with something from another device
+        let isIdleBefore = controller.status == .idle, shownAt = Date()
+        app.onLibraryNews?()
+        let showsNews = controller.status == .updated && controller.status.label == "Library updated"
+        try? await Task.sleep(for: .seconds(1.5))
+        app.onLibraryNews?()
+        try? await Task.sleep(for: .seconds(2))
+        let staysOn = controller.status == .updated
+        await wait(seconds: 5) { controller.status == .idle }
+        let length = Date().timeIntervalSince(shownAt)
+        check(isIdleBefore && showsNews && staysOn && length > 4.4 && length < 5.5, "The icon tells about news for three seconds after the last of it (\(String(format: "%.1f", length)) s)")
+
         // Uploads, with a download at the same time
         let sources = (0..<3).map { folder.appendingPathComponent("upload-\($0).jpg") }
         // The system takes the first few megabytes of an upload at once
@@ -432,6 +466,7 @@ enum TransferSelfTest {
             check(isSteady(uploads.fractions), "The icon follows the bytes of an upload and never goes back (\(Set(uploads.fractions).count) steps)")
             check(uploads.lines.contains { $0.hasPrefix("Uploading 1/3  ") && $0.hasSuffix(" Mbps") }, "The menu shows an upload's count and speed (\(uploads.lines))")
         }
+        app.onLibraryNews?()
         check(controller.status == .done(.upload) && app.uploadManager.items.allSatisfy { $0.status == .completed }, "Uploads end with the check mark")
         for gap in [0.7, 0.9, 1.1, 0.8, 1.2, 1.0] {
             try? await Task.sleep(for: .seconds(gap))
@@ -468,6 +503,8 @@ enum TransferSelfTest {
         controller.menuDidClose(menu)
         await wait(seconds: 5) { controller.status == .missingFolder("Camera missing") }
         check(controller.status == .missingFolder("Camera missing") && lines() == ["Camera missing"], "Then the icon tells about the missing folder")
+        app.onLibraryNews?()
+        check(controller.status == .missingFolder("Camera missing"), "and keeps doing so when a sync brings something")
 
         // Clicks, without any window
         opened = []
@@ -495,6 +532,7 @@ enum TransferSelfTest {
             check(controller.status == .disconnected && lines() == ["Can't reach the server: Server isn't responding", "Camera missing"], "A lost server comes first, with the reason (\(lines()))")
         }
         controller.stopFollowing()
+        check(app.onLibraryNews == nil, "Without the icon nobody asks for news")
     }
 
     private static func runLikeAnOpenMenu(seconds: Double) {
