@@ -11,6 +11,14 @@ struct SyncActivity {
         var isSpinning: Bool { if case .spinning = self { true } else { false } }
     }
 
+    /// What a finish has to tell.
+    struct Outcome: Equatable {
+        /// Sync Now was pressed.
+        var isAsked: Bool
+        /// A sync brought something from another device or person.
+        var hasNews: Bool
+    }
+
     /// How long nothing may happen before it counts as done. Immich keeps sending events for a while after an upload.
     static let quietTime: TimeInterval = 1.2
     static let quietTimeAfterUpload: TimeInterval = 2
@@ -29,10 +37,12 @@ struct SyncActivity {
     private var hasSyncFailed = false
     private var isEventWaiting = false
     /// Sync Now was pressed.
-    private var isAsked = false
+    private(set) var isAsked = false
     private var isAskedSync = false
     /// A sync in the background brought something.
     private var hasNews = false
+    private var hasNewsFromElsewhere = false
+    private var outcome: Outcome?
     private var isResting = false
     private var restEnd = Date.distantPast
     private var lastWork = Date.distantPast
@@ -81,14 +91,28 @@ struct SyncActivity {
         advance(to: now)
     }
 
-    mutating func syncEnded(succeeded: Bool, hasNews: Bool, at now: Date) {
+    mutating func syncEnded(succeeded: Bool, hasNews: Bool, isFromElsewhere: Bool = false, at now: Date) {
         advance(to: now)
         syncStart = nil
         isAskedSync = false
         hasSyncFailed = !succeeded
         if hasNews, !isResting { self.hasNews = true }
+        if isFromElsewhere { hasNewsFromElsewhere = true }
         noteBackgroundWork(at: now)
         advance(to: now)
+        // One that stays out of sight has no finish to wait for
+        if !state.isSpinning, !isAsked { finish(succeeded: succeeded) }
+    }
+
+    private mutating func finish(succeeded: Bool) {
+        if succeeded, isAsked || hasNewsFromElsewhere { outcome = Outcome(isAsked: isAsked, hasNews: hasNewsFromElsewhere) }
+        hasNewsFromElsewhere = false
+    }
+
+    /// Once for each finish that has something to tell.
+    mutating func takeOutcome() -> Outcome? {
+        defer { outcome = nil }
+        return outcome
     }
 
     /// The sync for the waiting events won't come, because the person signed out.
@@ -137,7 +161,9 @@ struct SyncActivity {
             guard !isUploading, syncStart == nil else { return }
             let isOverdue = now >= lastOwnWork + Self.longestTail
             guard isOverdue || (!isEventWaiting && now >= lastWork + quiet) else { return }
-            state = .finishing(since: now, succeeded: !hasSyncFailed && !hasFailedUploads)
+            let hasSucceeded = !hasSyncFailed && !hasFailedUploads
+            state = .finishing(since: now, succeeded: hasSucceeded)
+            finish(succeeded: hasSucceeded)
             (hasUploads, hasFailedUploads, hasSyncFailed, isAsked, hasNews) = (false, false, false, false, false)
             isResting = true
             restEnd = now + Self.restTime

@@ -119,7 +119,8 @@ enum TransferSelfTest {
             (.running(.upload, 0.55), "Uploading, 55%"), (.running(.download, 0.55), "Downloading, 55%"),
             (.running([.upload, .download], 0.55), "Uploading and downloading, 55%"), (.failed(uploads: 1, downloads: 0), "1 upload failed"),
             (.failed(uploads: 0, downloads: 2), "2 downloads failed"), (.failed(uploads: 2, downloads: 1), "2 uploads and 1 download failed"),
-            (.done(.download), "Download complete"), (.missingFolder("Camera missing"), "Camera missing"), (.disconnected, "Can't reach the server")
+            (.done(.download), "Download complete"), (.missingFolder("Camera missing"), "Camera missing"), (.disconnected, "Can't reach the server"),
+            (.upToDate, "Up to date")
         ]
         check(labels.allSatisfy { $0.label == $1 }, "The menu bar icon says what it shows")
 
@@ -294,6 +295,11 @@ enum TransferSelfTest {
         check(shown([0]) == [0...3] && shown([0, 1, 2.5, 5]) == [0...8], "News shows for three seconds, and stays while more arrives")
         check(shown([0, 5.6, 11.2, 16.8]) == [0...3] && shown([0, 5.6, 20]) == [0...3, 20...23], "A long row of changes shows it once, and later ones again")
         check(shown([0, 1], canShow: false).isEmpty, "Something more important hides it")
+        var asked = LibraryNews()
+        asked.arrive(at: Date(), canShow: true)
+        asked.end()
+        asked.arrive(at: Date(), canShow: true, isAskedFor: true, hasChanges: false)
+        check(asked.isShown && !asked.hasChanges, "A sync someone asked for always shows, also without changes")
         check(LibraryNews.restTime > SyncPace.gap(isInHurry: false) + 1, "The pause between syncs doesn't end a row")
     }
 

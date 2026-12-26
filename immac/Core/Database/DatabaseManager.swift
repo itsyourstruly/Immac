@@ -630,6 +630,18 @@ final class DatabaseManager: Sendable {
         }
     }
 
+    /// How many photos and videos the Library has.
+    func mediaCounts() throws -> (photos: Int, videos: Int) {
+        try dbPool.read { db in
+            let row = try Row.fetchOne(db, sql: """
+                SELECT COUNT(*) AS total, COALESCE(SUM(UPPER(type) = 'VIDEO'), 0) AS videos FROM assets
+                WHERE isTrashed = 0 AND LOWER(visibility) = 'timeline'
+                """)
+            let total: Int = row?["total"] ?? 0, videos: Int = row?["videos"] ?? 0
+            return (total - videos, videos)
+        }
+    }
+
     func fetchAssetCount() throws -> Int {
         try dbPool.read { db in
             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM assets WHERE isTrashed = 0 AND LOWER(visibility) = 'timeline'") ?? 0

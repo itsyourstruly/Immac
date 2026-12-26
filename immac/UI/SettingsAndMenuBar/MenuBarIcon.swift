@@ -24,12 +24,18 @@ struct LibraryNews {
     static let restTime: TimeInterval = 8
 
     private(set) var isShown = false
+    /// False when a sync the person asked for found nothing new.
+    private(set) var hasChanges = true
+    private(set) var isAskedFor = false
     private var last = Date.distantPast
 
     /// `canShow` is false while the icon has something more important to tell.
-    mutating func arrive(at now: Date, canShow: Bool) {
-        if isShown || now >= last + Self.restTime { isShown = canShow }
-        last = now
+    /// A sync the person asked for always shows, also without changes.
+    mutating func arrive(at now: Date, canShow: Bool, isAskedFor: Bool = false, hasChanges: Bool = true) {
+        self.hasChanges = hasChanges || (isShown && self.hasChanges)
+        self.isAskedFor = isAskedFor || (isShown && self.isAskedFor)
+        if isShown || isAskedFor || now >= last + Self.restTime { isShown = canShow }
+        if hasChanges { last = now }
     }
 
     mutating func end() { isShown = false }
@@ -50,6 +56,8 @@ enum MenuBarStatus: Equatable {
     case missingFolder(String)
     /// A sync brought something from another device or person.
     case updated
+    /// A sync the person asked for found nothing new.
+    case upToDate
     case idle
 
     var label: String {
@@ -67,6 +75,7 @@ enum MenuBarStatus: Equatable {
             return kinds == .upload ? "Upload complete" : kinds == .download ? "Download complete" : "Uploads and downloads complete"
         case .missingFolder(let text): return text
         case .updated: return "Library updated"
+        case .upToDate: return "Up to date"
         case .idle: return "immac"
         }
     }
@@ -75,21 +84,13 @@ enum MenuBarStatus: Equatable {
 /// Draws the menu bar icon: the blades of the app icon, which fill one after another while uploading or downloading,
 /// and tell the rest with their color.
 struct MenuBarIcon: Equatable {
-    enum Look: Equatable {
-        case idle
-        /// Files are held over the icon.
-        case dropTarget
-        /// Out of `fillSteps`.
-        case filling(Int)
-        case done, failed, disconnected, missingFolder, updated
-    }
+    typealias Look = BladeLook
 
     var look: Look
     /// The menu bar's appearance, for the pictures that have colors of their own.
     var isDark = false
 
-    private static let stepsPerBlade = 10
-    static let fillSteps = IconBlades.count * stepsPerBlade
+    static let fillSteps = BladeLook.fillSteps
     /// Enough to see that an upload has started.
     private static let firstStep = 5
     static let size = NSSize(width: 20, height: 22)
@@ -103,39 +104,11 @@ struct MenuBarIcon: Equatable {
     nonisolated func image() -> NSImage {
         let image = NSImage(size: Self.size, flipped: false) { rect in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
-            draw(in: Self.bladeArea.offsetBy(dx: rect.minX, dy: rect.minY), context)
+            look.draw(in: Self.bladeArea.offsetBy(dx: rect.minX, dy: rect.minY), context, isDark: isDark)
             return true
         }
         // A template follows the menu bar by itself, but would lose the colors
         image.isTemplate = look == .idle
         return image
-    }
-
-    private nonisolated func draw(in rect: NSRect, _ context: CGContext) {
-        let blue = CGColor.hex(0x0a84ff), green = CGColor.hex(0x30b454)
-        let solid = CGColor.hex(look == .idle || !isDark ? 0x000000 : 0xffffff)
-        let dimmed = solid.copy(alpha: 0.3) ?? solid
-        switch look {
-        case .idle:
-            IconBlades.draw(in: rect, context) { _ in solid }
-        case .dropTarget:
-            IconBlades.draw(in: rect, context) { _ in blue }
-        case .filling(let step):
-            let (full, rest) = step.quotientAndRemainder(dividingBy: Self.stepsPerBlade)
-            IconBlades.draw(in: rect, context) { $0 < full ? blue : dimmed }
-            if rest > 0 {
-                IconBlades.drawPart(CGFloat(rest) / CGFloat(Self.stepsPerBlade), of: full, in: rect, context, color: blue)
-            }
-        case .done:
-            IconBlades.draw(in: rect, context) { _ in green }
-        case .failed:
-            IconBlades.draw(in: rect, context) { _ in .hex(0xff3b30) }
-        case .disconnected:
-            IconBlades.draw(in: rect, context) { $0 < 2 ? solid : dimmed }
-        case .missingFolder:
-            IconBlades.draw(in: rect, context) { $0 == 0 ? .hex(0xffb800) : solid }
-        case .updated:
-            IconBlades.draw(in: rect, context) { $0 == 0 ? green : solid }
-        }
     }
 }

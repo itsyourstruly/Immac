@@ -391,6 +391,12 @@ final class AppState {
     var onSyncSettingsChanged: (() -> Void)?
     /// After a sync that brought something from another device or person. Set only while the menu bar icon is there to show it.
     @ObservationIgnored var onLibraryNews: (() -> Void)?
+    /// The person asked for a sync.
+    @ObservationIgnored var onSyncAsked: (() -> Void)?
+    /// When that has finished, instead of `onLibraryNews`. Says whether it brought something from elsewhere.
+    @ObservationIgnored var onAskedSyncDone: ((Bool) -> Void)?
+    /// Until everything that belongs to the sync has finished, like the toolbar's icon.
+    var isAskedSyncRunning: Bool { syncActivity.isAsked }
     var onBackgroundModeChanged: (() -> Void)?
     var onDropPopupChanged: (() -> Void)?
     /// For folders just added, says whether the files already in them should be uploaded.
@@ -988,6 +994,7 @@ final class AppState {
     func syncNow() async {
         guard credentials != nil else { return }
         askedSyncs += 1
+        onSyncAsked?()
         noteActivity { $0.syncAsked(at: $1) }
         await performDeltaSync(isCatchUp: true, isAskedFor: true)
     }
@@ -1022,6 +1029,9 @@ final class AppState {
 
     private func followActivity() {
         if syncState != syncActivity.state { syncState = syncActivity.state }
+        if let outcome = syncActivity.takeOutcome() {
+            if outcome.isAsked { onAskedSyncDone?(outcome.hasNews) } else { onLibraryNews?() }
+        }
         activityTask?.cancel()
         guard let next = syncActivity.nextCheck else { return activityTask = nil }
         activityTask = Task {
@@ -1049,13 +1059,13 @@ final class AppState {
         eventSyncTask = nil
         catchUp.syncStarted(at: start)
         isSyncing = true
-        var hasSucceeded = false, hasNews = false
+        var hasSucceeded = false, hasNews = false, isNews = false
         noteActivity { $0.syncStarted(at: $1) }
         defer {
             isSyncing = false
             catchUp.syncEnded(startedAt: start, succeeded: hasSucceeded)
             if hadEvents { syncPace.syncEnded(at: Date()) }
-            noteActivity { $0.syncEnded(succeeded: hasSucceeded, hasNews: hasNews, at: $1) }
+            noteActivity { $0.syncEnded(succeeded: hasSucceeded, hasNews: hasNews, isFromElsewhere: isNews, at: $1) }
             trashedDuringSync = []
             if syncAgainWhenDone {
                 syncAgainWhenDone = false
@@ -1080,7 +1090,7 @@ final class AppState {
             hasSucceeded = true
             hasNews = !result.changes.isEmpty
             if hasNews || isCatchUp { finderLocation.libraryChanged() }
-            if result.isNews { onLibraryNews?() }
+            isNews = result.isNews
             let hasNewRows = result.changes.hasNewRows || result.changes.isUnknown || !trashedDuringSync.isEmpty
             if !trashedDuringSync.isEmpty { try? database?.markAssetsTrashed(ids: Array(trashedDuringSync), trashed: true) }
             syncsEverything = !result.usedFallback

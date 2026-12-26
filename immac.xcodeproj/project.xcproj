@@ -38,8 +38,15 @@
             "Core/Transfers/DownloadProbe.swift",
             "Core/Upload/StreamingUploadBuilder.swift",
           ],
-        },
-        {
+        }, {
+          "target": "immacWidget",
+          "inclusions": [
+            "Core/AppIcon/BladeLook.swift",
+            "Core/AppIcon/IconDrawing.swift",
+            "Core/AppIcon/IconStyle.swift",
+            "Core/Widget/WidgetSnapshot.swift",
+          ],
+        }, {
           "target": "immacDock",
           "inclusions": [
             "Core/AppIcon/IconDrawing.swift",
@@ -61,11 +68,21 @@
           ],
         },
       ],
-    }, {
+    },
+    { "kind": "folder", "path": "immacDock", "target-membership": [ "immacDock" ] },
+    {
       "kind": "folder",
-      "path": "immacDock",
+      "path": "immacWidget",
       "target-membership": [
-        "immacDock",
+        "immacWidget",
+      ],
+      "membership-exceptions": [
+        {
+          "target": "immacWidget",
+          "exclusions": [
+            "Info.plist",
+          ],
+        },
       ],
     }, {
       "kind": "group",
@@ -73,6 +90,7 @@
       "children": [
         { "path": "<PRODUCTS>/immac.app", "id": "F042B97A30DB1C1600B59314", "type": "wrapper.application", "index": false },
         { "path": "<PRODUCTS>/immacFinder.appex", "id": "F042B97A30DB1C1600B59315", "type": "wrapper.app-extension", "index": false, "target-membership": [ { "build-phase": "immac/copy/Embed Foundation Extensions", "code-sign-on-copy": true, "header-preservation": "remove-on-copy" } ] },
+        { "path": "<PRODUCTS>/immacWidget.appex", "id": "F042B97A30DB1C1600B59317", "type": "wrapper.app-extension", "index": false, "target-membership": [ { "build-phase": "immac/copy/Embed Foundation Extensions", "code-sign-on-copy": true, "header-preservation": "remove-on-copy" } ] },
         { "path": "<PRODUCTS>/immacDock.docktileplugin", "id": "F042B97A30DB1C1600B59316", "type": "wrapper.cfbundle", "index": false, "target-membership": [ { "build-phase": "immac/copy/Embed Dock Plug-in", "code-sign-on-copy": true, "header-preservation": "remove-on-copy" } ] },
       ],
     },
@@ -86,6 +104,7 @@
       "dependencies": [
         "immacDock",
         "immacFinder",
+        "immacWidget",
       ],
       "build-phases": [
         "compile-sources",
@@ -95,8 +114,7 @@
           "kind": "copy",
           "name": "Embed Foundation Extensions",
           "bundle-base-path": "plugins-directory",
-        },
-        {
+        }, {
           "kind": "copy",
           "name": "Embed Dock Plug-in",
           "bundle-base-path": "plugins-directory",
@@ -180,6 +198,43 @@
         ],
         "MARKETING_VERSION": "1.0",
         "PRODUCT_BUNDLE_IDENTIFIER": "amo.immac.finder",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "SKIP_INSTALL": "YES",
+        "STRING_CATALOG_GENERATE_SYMBOLS": "YES",
+        "SWIFT_APPROACHABLE_CONCURRENCY": "YES",
+        "SWIFT_EMIT_LOC_STRINGS": "YES",
+        "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY": "YES",
+        "SWIFT_VERSION": "6.0",
+      },
+    }, {
+      "name": "immacWidget",
+      "id": "F042B97930DB1C1600B59317",
+      "product": "Products/immacWidget.appex",
+      "product-type": "app-extension",
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+        "resources",
+      ],
+      "build-settings": {
+        "APPLICATION_EXTENSION_API_ONLY": "YES",
+        "CODE_SIGN_ENTITLEMENTS": "immacWidget/immacWidget.entitlements",
+        "CODE_SIGN_STYLE": "Automatic",
+        "CURRENT_PROJECT_VERSION": "1",
+        "DEVELOPMENT_TEAM": "674BLKXUR9",
+        "ENABLE_APP_SANDBOX": "YES",
+        "ENABLE_HARDENED_RUNTIME": "YES",
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "INFOPLIST_FILE": "immacWidget/Info.plist",
+        "INFOPLIST_KEY_CFBundleDisplayName": "immac",
+        "INFOPLIST_KEY_NSHumanReadableCopyright": "",
+        "LD_RUNPATH_SEARCH_PATHS": [
+          "$(inherited)",
+          "@executable_path/../Frameworks",
+          "@executable_path/../../../../Frameworks",
+        ],
+        "MARKETING_VERSION": "1.0",
+        "PRODUCT_BUNDLE_IDENTIFIER": "amo.immac.widget",
         "PRODUCT_NAME": "$(TARGET_NAME)",
         "SKIP_INSTALL": "YES",
         "STRING_CATALOG_GENERATE_SYMBOLS": "YES",

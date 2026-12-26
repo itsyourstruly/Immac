@@ -807,10 +807,10 @@ enum SelfTestRunner {
             // Drawn away from the main thread, as the system may do
             let looks = await Task.detached {
                 // Completely full looks like files being held over it
-                let looks = (steps[0]..<MenuBarIcon.fillSteps).map(MenuBarIcon.Look.filling) + [.idle, .dropTarget, .done, .failed, .disconnected, .missingFolder, .updated]
+                let looks = (steps[0]..<MenuBarIcon.fillSteps).map(MenuBarIcon.Look.filling) + [.idle, .dropTarget, .done, .failed, .disconnected, .missingFolder, .updated, .upToDate]
                 return looks.map { Self.pixels(of: MenuBarIcon(look: $0).image()) }
             }.value
-            let lightAndDark = [MenuBarIcon.Look.filling(9), .disconnected, .missingFolder, .updated].allSatisfy {
+            let lightAndDark = [MenuBarIcon.Look.filling(9), .disconnected, .missingFolder, .updated, .upToDate].allSatisfy {
                 Self.pixels(of: MenuBarIcon(look: $0).image()) != Self.pixels(of: MenuBarIcon(look: $0, isDark: true).image())
             }
             check(Set(looks).count == looks.count && lightAndDark, "Every state of the menu bar icon looks different, and follows a light or dark menu bar")

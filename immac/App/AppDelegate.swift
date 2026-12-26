@@ -13,11 +13,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var activeObserver: NSObjectProtocol?
     private var dropPopup: DropPopupController?
     private var appIcon: AppIconController?
+    private var widget: WidgetUpdater?
+    /// Clicked in the widget before the app was ready.
+    private var pendingURL: URL?
     private var launchState: AppState?
     private var hasLaunched = false
     private var startsInMenuBar = false
     /// Files sent from Finder before the app was ready to upload them.
     private var pendingFinderURLs: [URL] = []
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Handled here instead of by SwiftUI, which would open the main window for every link
+        NSAppleEventManager.shared().setEventHandler(
+            self, andSelector: #selector(handleURL(_:reply:)), forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL)
+        )
+    }
+
+    @objc private func handleURL(_ event: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
+        guard let url = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue.flatMap(URL.init(string:)) else { return }
+        open(url)
+    }
+
+    /// Shows what was clicked in the widget.
+    private func open(_ url: URL) {
+        guard let statusBarController else { return pendingURL = url }
+        widget?.widgetOpened()
+        if url.host() == "status", let kind = Int(url.lastPathComponent).flatMap(MenuBarActivity.Kind.init) {
+            statusBarController.openFromWidget(kind)
+        } else {
+            showMainWindow()
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.servicesProvider = self
@@ -92,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onOpenSettings: { [weak self] in self?.showSettings() }
         )
         statusBarController?.setVisible(appState.settings.isMenuBarIconShown)
+        if let statusBarController { widget = WidgetUpdater(appState: appState, statusBar: statusBarController) }
         dropPopup = DropPopupController(
             appState: appState,
             menuBarIconFrame: { [weak self] in self?.statusBarController?.iconFrame },
@@ -174,6 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ) { [weak self] _ in
                 Task { @MainActor in
                     self?.appState?.becameActive()
+                    self?.widget?.lookForWidgets()
                     self?.appState?.finderLocation.appBecameActive()
                 }
             }
@@ -194,6 +222,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         reconfigureServices()
+        if let pendingURL {
+            self.pendingURL = nil
+            open(pendingURL)
+        }
     }
 
     private func showMainWindow() {
@@ -309,6 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        widget?.appWillQuit()
         if let obs = windowCloseObserver {
             NotificationCenter.default.removeObserver(obs)
         }

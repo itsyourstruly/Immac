@@ -121,7 +121,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 NSStatusBar.system.removeStatusItem(item)
                 statusItem = nil
             }
-            stopFollowing()
+            if !isNeededByWidget { stopFollowing() }
             appearanceObserver = nil
             shownIcon = nil
             isDropTarget = false
@@ -150,7 +150,32 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         appearanceObserver = button.observe(\.effectiveAppearance) { [weak self] _, _ in
             Task { @MainActor in self?.updateIcon() }
         }
-        startFollowing()
+        if isFollowing { updateIcon() } else { startFollowing() }
+    }
+
+    // MARK: - Widget
+
+    /// Tells the widget when the status may have changed, which can be many times a second.
+    var onStatusChanged: (() -> Void)?
+    /// The icon tells about a sync the person asked for.
+    var isAskedSyncShown: Bool { news.isShown && news.isAskedFor }
+    /// The widget shows the status also while the icon is turned off.
+    var isNeededByWidget = false {
+        didSet {
+            guard isNeededByWidget != oldValue else { return }
+            if isNeededByWidget {
+                if !isFollowing { startFollowing() }
+            } else if statusItem == nil {
+                stopFollowing()
+            }
+        }
+    }
+
+    /// What a click on a status in the widget opens. Unlike the menu, it always shows something.
+    func openFromWidget(_ kind: MenuBarActivity.Kind) {
+        let needsWindow = kind == .downloadFailed || (kind == .server && appState.serverProblem?.needsNewAddress != true)
+        open(kind)
+        if needsWindow { onOpenWindow() }
     }
 
     // MARK: - Following the app
@@ -160,6 +185,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let uploads = appState.uploadManager.parts, downloads = appState.downloads.parts
         (uploadRun, downloadRun, combinedRun) = (TransferRun(uploads), TransferRun(downloads), TransferRun(uploads + downloads))
         appState.onLibraryNews = { [weak self] in self?.showNews() }
+        appState.onSyncAsked = { [weak self] in self?.endNews() }
+        appState.onAskedSyncDone = { [weak self] in self?.showNews(isAskedFor: true, hasChanges: $0) }
         follow()
     }
 
@@ -168,6 +195,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         for task in [followTask, doneTask, disconnectTask, fillTask, speedTask, newsTask] { task?.cancel() }
         (followTask, doneTask, disconnectTask, fillTask, speedTask, newsTask) = (nil, nil, nil, nil, nil, nil)
         appState.onLibraryNews = nil
+        appState.onSyncAsked = nil
+        appState.onAskedSyncDone = nil
         news = LibraryNews()
         isDisconnected = false
         refreshTimer?.invalidate()
@@ -234,18 +263,24 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     /// More of it while it shows keeps it there.
-    private func showNews() {
-        news.arrive(at: Date(), canShow: status == .idle || status == .updated)
+    private func showNews(isAskedFor: Bool = false, hasChanges: Bool = true) {
+        news.arrive(at: Date(), canShow: [.idle, .updated, .upToDate].contains(status), isAskedFor: isAskedFor, hasChanges: hasChanges)
         guard news.isShown else { return }
         updateIcon()
         newsTask?.cancel()
         newsTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(LibraryNews.showTime))
-            guard !Task.isCancelled, let self else { return }
-            self.newsTask = nil
-            self.news.end()
-            self.updateIcon()
+            guard !Task.isCancelled else { return }
+            self?.endNews()
         }
+    }
+
+    /// Also when the person asks for a sync, or the last one's green would look like the new one has finished.
+    private func endNews() {
+        newsTask?.cancel()
+        newsTask = nil
+        news.end()
+        updateIcon()
     }
 
     private func scheduleFollow() {
@@ -306,10 +341,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             if downloadRun.state == .done { kinds.insert(.download) }
             return .done(kinds)
         }
-        return MenuBarActivity.missingText(Self.names(of: missingFolders)).map(MenuBarStatus.missingFolder) ?? (news.isShown ? .updated : .idle)
+        if let text = MenuBarActivity.missingText(Self.names(of: missingFolders)) { return .missingFolder(text) }
+        return !news.isShown ? .idle : news.hasChanges ? .updated : .upToDate
     }
 
     private func updateIcon() {
+        onStatusChanged?()
         guard let button = statusItem?.button else { return }
         let status = self.status
         if button.toolTip != status.label {
@@ -317,26 +354,30 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             button.setAccessibilityLabel(status.label)
         }
 
-        let look: MenuBarIcon.Look
         if case .running(_, let fraction) = status {
             fill(to: MenuBarIcon.step(for: fraction))
-            look = .filling(fillStep)
-        } else {
-            if combinedRun.fraction == nil { fillStep = 0 }
-            switch status {
-            case .failed: look = .failed
-            case .disconnected: look = .disconnected
-            case .done: look = .done
-            case .missingFolder: look = .missingFolder
-            case .updated: look = .updated
-            case .running, .idle: look = .idle
-            }
+        } else if combinedRun.fraction == nil {
+            fillStep = 0
         }
+        let look = Self.look(for: status, step: fillStep)
         let isDark = button.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let icon = MenuBarIcon(look: isDropTarget ? .dropTarget : look, isDark: isDark)
         guard icon != shownIcon else { return }
         shownIcon = icon
         button.image = icon.image()
+    }
+
+    static func look(for status: MenuBarStatus, step: Int) -> BladeLook {
+        switch status {
+        case .running: return .filling(step)
+        case .failed: return .failed
+        case .disconnected: return .disconnected
+        case .done: return .done
+        case .missingFolder: return .missingFolder
+        case .updated: return .updated
+        case .upToDate: return .upToDate
+        case .idle: return .idle
+        }
     }
 
     /// Rises one small step at a time, also when a file finishes at once.
@@ -497,7 +538,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     /// Goes to where the person can see or solve it.
     @objc private func handleLine(_ item: NSMenuItem) {
-        switch MenuBarActivity.Kind(rawValue: item.tag) {
+        if let kind = MenuBarActivity.Kind(rawValue: item.tag) { open(kind) }
+    }
+
+    private func open(_ kind: MenuBarActivity.Kind) {
+        switch kind {
         case .server:
             if appState.isServerLost, !appState.isRejectedByServer, appState.serverProblem?.needsNewAddress == true {
                 appState.settingsTab = .account
@@ -519,8 +564,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             onOpenSettings()
         case .syncing:
             onOpenWindow()
-        case nil:
-            break
         }
     }
 

@@ -277,6 +277,7 @@ extension AssetRemovalSelfTest {
             StandInServer.state.withLock { $0.syncLines += lines.map { StandInServer.line($0.0, $0.1) } }
             let before = news
             await app.performDeltaSync(reset: reset)
+            while app.syncState.isSpinning { try? await Task.sleep(for: .milliseconds(50)) }
             return news > before
         }
         func change(_ id: String, _ change: (inout StandInServer.Photo) -> Void) async -> Bool {
