@@ -532,11 +532,12 @@ final class DatabaseManager: Sendable {
     func fetchTimelineAssets(favoritesOnly: Bool = false) throws -> [AssetRecord] {
         try dbPool.read { db in
             if favoritesOnly {
+                // Hidden ones are the clips of Live Photos, which can be favorites too. Immich makes no thumbnails for them
                 return try AssetRecord.fetchAll(
                     db,
                     sql: """
                     SELECT * FROM assets
-                    WHERE isTrashed = 0 AND isFavorite = 1 AND LOWER(visibility) != 'locked'
+                    WHERE isTrashed = 0 AND isFavorite = 1 AND LOWER(visibility) NOT IN ('locked', 'hidden')
                     ORDER BY localDateTime DESC, id ASC
                     """
                 )
@@ -565,7 +566,7 @@ final class DatabaseManager: Sendable {
         try dbPool.read { db in
             try AssetRecord.fetchAll(
                 db,
-                sql: "SELECT * FROM assets WHERE isTrashed = 1 ORDER BY localDateTime DESC, id ASC"
+                sql: "SELECT * FROM assets WHERE isTrashed = 1 AND LOWER(visibility) != 'hidden' ORDER BY localDateTime DESC, id ASC"
             )
         }
     }

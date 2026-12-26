@@ -69,7 +69,7 @@ struct LockedFolderSectionView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .selectionBar(appState, assets: lockedAssets, isLocked: true)
+                .selectionBar(appState, page: .lockedFolder, assets: lockedAssets)
                 .toolbar {
                     if !appState.isViewerVisible {
                         ToolbarItem(placement: .primaryAction) {

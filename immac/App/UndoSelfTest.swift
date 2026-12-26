@@ -40,13 +40,13 @@ extension AssetRemovalSelfTest {
         await app.moveToTrash(ids: [ids[4], ids[5], ids[6]])
         let trashed = app.trashedAssets.count
         await undo()
-        check(trashed == 3 && app.trashedAssets.isEmpty && !StandInServer.photo(ids[4]).isTrashed && app.lastUndo == nil && toast() == "Restored 3 items",
+        check(trashed == 3 && app.trashedAssets.isEmpty && !StandInServer.photo(ids[4]).isTrashed && app.lastUndo == nil && toast() == "Restored 3",
               "Undoing the Trash restores the photos (\(toast()))")
 
         await app.moveToTrash(ids: [ids[4], ids[5], ids[6]])
         StandInServer.state.withLock { $0.missingIds = [ids[5]] }
         await undo()
-        check(!StandInServer.photo(ids[4]).isTrashed && !StandInServer.photo(ids[6]).isTrashed && toast().hasPrefix("Restored 2 of 3 items"),
+        check(!StandInServer.photo(ids[4]).isTrashed && !StandInServer.photo(ids[6]).isTrashed && toast().hasPrefix("Restored 2 of 3"),
               "One that is gone for good is left out, and it says so (\(toast()))")
         StandInServer.state.withLock { $0.missingIds = [] }
 
@@ -79,7 +79,7 @@ extension AssetRemovalSelfTest {
         app.albumPicker = nil
         let told = toast()
         await undo()
-        check(isQuiet && told == "Added 1 item to \"Album\"" && !StandInServer.photo(ids[10]).isInAlbum && StandInServer.photo(ids[11]).isInAlbum,
+        check(isQuiet && told == "Added 1 to \"Album\"" && !StandInServer.photo(ids[10]).isInAlbum && StandInServer.photo(ids[11]).isInAlbum,
               "Undoing an album takes out only what was added, once the sheet is closed (\(told))")
         _ = await app.removeFromAlbum(id: "album", assetIds: [ids[12], ids[13]])
         StandInServer.state.withLock { $0.albumCover = ids[20] }
@@ -213,7 +213,7 @@ extension AssetRemovalSelfTest {
         app.deleteAlbum(album, movingToTrash: [ids[40], ids[41]])
         app.endPill()
         await wait { toast().hasPrefix("Deleted") }
-        check(text == "Deleting \"Album\" and 2 items" && waits && nothing && deletions() == ["/api/assets", "/api/albums/album"] && StandInServer.photo(ids[41]).isTrashed,
+        check(text == "Deleting \"Album\" and moving 2 to Trash" && waits && nothing && deletions() == ["/api/assets", "/api/albums/album"] && StandInServer.photo(ids[41]).isTrashed,
               "An album's contents wait and are undone with it, and go to the Trash first (\(toast()))")
         app.dropPill()
         await bringBack()

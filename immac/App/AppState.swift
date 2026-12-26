@@ -530,6 +530,8 @@ final class AppState {
         }
     }
 
+    func isFavorite(_ asset: AssetRecord) -> Bool { assetChanges[asset.id]?.isFavorite ?? asset.isFavorite }
+
     /// Whether a photo is still outside the Trash and the Locked Folder, as far as this app knows.
     func isCurrent(_ id: String) -> Bool {
         guard let place = assetChanges[id]?.place else { return true }
@@ -552,7 +554,7 @@ final class AppState {
         guard !isRunning else { return uploadsBefore = finished }
         let new = finished.subtracting(uploadsBefore)
         guard isWindowOpen, !new.isEmpty else { return }
-        showToast("Uploaded \(Self.items(new.count))", icon: "arrow.up.circle", actions: [showPhotoAction(new.sorted())], waits: true)
+        showToast("Uploaded \(new.count)", icon: "arrow.up.circle", actions: [showPhotoAction(new.sorted())], waits: true)
     }
 
     /// With an album, an open page of it loads its photos again.
@@ -1139,9 +1141,9 @@ final class AppState {
             if let updated = LibraryList.updated(self[keyPath: list], replacing: ids, with: records.filter(belongs)) { self[keyPath: list] = updated }
         }
         update(\.timelineAssets) { !$0.isTrashed && $0.visibility.lowercased() == "timeline" }
-        update(\.favoriteAssets) { !$0.isTrashed && $0.isFavorite && $0.visibility.lowercased() != "locked" }
+        update(\.favoriteAssets) { !$0.isTrashed && $0.isFavorite && !["locked", "hidden"].contains($0.visibility.lowercased()) }
         update(\.archivedAssets) { !$0.isTrashed && $0.visibility.lowercased() == "archive" }
-        update(\.trashedAssets) { $0.isTrashed }
+        update(\.trashedAssets) { $0.isTrashed && $0.visibility.lowercased() != "hidden" }
         if !stacks.isEmpty {
             var map = stackPrimaryMap
             for id in stacks { map[id] = covers[id] }
@@ -1630,7 +1632,7 @@ final class AppState {
         let changed = assets.filter { (assetChanges[$0.id]?.isFavorite ?? $0.isFavorite) != targetFavorite }.map(\.id)
         do {
             try await setFavorite(ids, targetFavorite)
-            let what = ids.count == 1 ? "" : " \(Self.items(changed.count))"
+            let what = ids.count == 1 ? "" : " \(changed.count)"
             showToast(
                 targetFavorite ? "Added\(what) to Favorites" : "Removed\(what) from Favorites",
                 icon: targetFavorite ? "heart.fill" : "heart.slash",
@@ -1638,7 +1640,7 @@ final class AppState {
                     let ids = changed.filter { (assetChanges[$0]?.isFavorite ?? targetFavorite) == targetFavorite }
                     let done = try await Self.withoutRefused(ids) { try await setFavorite($0, !targetFavorite) }
                     return try Self.undone(done.count, of: changed.count) {
-                        targetFavorite ? "Removed \($0) from Favorites" : "Added \($0) to Favorites again"
+                        targetFavorite ? "Removed \($0) from Favorites" : "Brought \($0) back to favorites"
                     }
                 }
             )
@@ -1698,7 +1700,7 @@ final class AppState {
             async let hasTrash = force ? false : (try? await apiClient.isTrashEnabled()) ?? true
             try await delete(ids, force: force)
             if await hasTrash {
-                showToast(message ?? "Moved \(Self.items(ids.count)) to Trash", icon: "trash", undo: UndoStep(title: "Move to Trash") { [self] in
+                showToast(message ?? "Moved \(ids.count) to Trash", icon: "trash", undo: UndoStep(title: "Move to Trash") { [self] in
                     let trashed = ids.filter { place(of: $0) == nil || place(of: $0) == .trash }
                     let done = try await Self.withoutRefused(trashed) { try await restore($0) }
                     let text = try Self.undone(done.count, of: ids.count) { "Restored \($0)" }
@@ -1707,7 +1709,7 @@ final class AppState {
                 })
             } else {
                 lastUndo = nil
-                showToast("Deleted \(Self.items(ids.count)) permanently", icon: "trash")
+                showToast("Deleted \(ids.count) permanently", icon: "trash")
             }
             return true
         } catch {
@@ -1804,7 +1806,7 @@ final class AppState {
         guard !ids.isEmpty else { return false }
         do {
             try await restore(ids)
-            showToast("Restored \(Self.items(ids.count))", icon: "arrow.up.bin", undo: undoRestoring(ids))
+            showToast("Restored \(ids.count)", icon: "arrow.up.bin", undo: undoRestoring(ids))
             return true
         } catch {
             showToast("Couldn't restore: \(error.localizedDescription)", actions: [.tryAgain { await self.restoreFromTrash(ids: ids) }])
@@ -1847,7 +1849,7 @@ final class AppState {
             try await whileWaiting(for: ids) { try await apiClient.restoreAllTrash(ids) }
             didRestore(ids)
             await performDeltaSync()
-            showToast("Restored all items from Trash", icon: "arrow.up.bin", undo: ids.isEmpty ? nil : undoRestoring(ids))
+            showToast("Restored \(ids.count) from Trash", icon: "arrow.up.bin", undo: ids.isEmpty ? nil : undoRestoring(ids))
         } catch {
             showToast("Couldn't restore everything: \(error.localizedDescription)", actions: [.tryAgain { await self.restoreAllTrash() }])
         }
@@ -1885,8 +1887,8 @@ final class AppState {
             if !removed.isEmpty { albumContentsChanged() }
             let change = MembershipChange(kind: .album, id: id, name: album?.albumName ?? "the album", removed: removed, cover: album?.albumThumbnailAssetId)
             showToast(
-                removed.count == ids.count ? change.text : "Removed \(removed.count) of \(Self.items(ids.count)). Immich refused the others.",
-                icon: "rectangle.stack.badge.minus", undo: removed.isEmpty ? nil : undoStep("Remove from Album", for: [change])
+                removed.count == ids.count ? change.text : "Removed \(removed.count) of \(ids.count). Immich refused the others.",
+                icon: "rectangle.stack.slash", undo: removed.isEmpty ? nil : undoStep("Remove from Album", for: [change])
             )
             return removed
         } catch {
@@ -1937,7 +1939,7 @@ final class AppState {
     func downloadOriginals(_ assets: [AssetRecord], to folderURL: URL) async {
         let ids = downloads.add(assets.map { DownloadFile(size: $0.fileSizeInByte, folder: folderURL) })
         do {
-            showToast("Downloading \(assets.count) items…", icon: "arrow.down.circle")
+            showToast("Downloading \(assets.count)…", icon: "arrow.down.circle")
             var lastSavedURL: URL?
             let fm = FileManager.default
             for (asset, id) in zip(assets, ids) {
@@ -1952,7 +1954,7 @@ final class AppState {
                     try await apiClient.downloadOriginalToFile(assetId: asset.id, destinationURL: dest, edited: !asset.isVideo, probe: $0)
                 }
             }
-            showToast("Downloaded \(assets.count) items", duration: 5.0, revealFileURL: lastSavedURL ?? folderURL)
+            showToast("Downloaded \(assets.count)", duration: 5.0, revealFileURL: lastSavedURL ?? folderURL)
         } catch {
             downloads.failWaiting(ids, error)
             showToast("Couldn't download: \(error.localizedDescription)", actions: [.tryAgain { await self.downloadOriginals(assets, to: folderURL) }])
@@ -2066,7 +2068,7 @@ final class AppState {
             try await setVisibility(of: ids, to: destination)
             lastUndo = nil
             showToast(
-                "Moved \(Self.items(ids.count)) to \(destination.title)", icon: destination == .library ? "tray.and.arrow.up" : destination.systemImage,
+                "Moved \(ids.count) to \(destination.title)", icon: destination == .library ? "tray.and.arrow.up" : destination.systemImage,
                 undo: old.isEmpty ? nil : albums.map { undoMove(from: destination, to: old, albums: $0) }
             )
             // Covers photos this Mac had no record of, such as ones coming out of the Locked Folder
@@ -2121,11 +2123,11 @@ final class AppState {
             let record = AssetRecord(from: try await apiClient.fetchAsset(id: assetId))
             if record.isTrashed {
                 selectedSection = .trash
-                showToast("This item is in the Trash")
+                showToast("This is in the Trash")
             } else if record.visibility == AssetDestination.archive.rawValue {
                 await refreshArchiveFromServer()
                 selectedSection = .archive
-                showToast("This item is in the Archive")
+                showToast("This is in the Archive")
                 await revealInGrid(assetId: assetId, section: .archive)
             } else {
                 openViewer(assets: [record], selectedAssetId: assetId, sourceRect: nil)

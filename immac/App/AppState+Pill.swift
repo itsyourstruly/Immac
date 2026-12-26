@@ -239,17 +239,15 @@ extension AppState {
         return done
     }
 
-    nonisolated static func items(_ count: Int) -> String { "\(count) item\(count == 1 ? "" : "s")" }
-
     /// For names in a sentence, which must not make the pill wider than the window.
     nonisolated static func quoted(_ name: String) -> String {
         "\"\(name.count > 40 ? name.prefix(38) + "…" : name[...])\""
     }
 
-    /// "Restored 3 items", or how many of them.
+    /// "Restored 3", or how many of them.
     nonisolated static func undone(_ done: Int, of total: Int, _ text: (String) -> String) throws -> String {
         guard done > 0 else { throw UndoProblem.changedMeanwhile }
-        return done == total ? text(items(total)) : text("\(done) of \(items(total))") + ". The rest changed in the meantime."
+        return done == total ? text("\(total)") : text("\(done) of \(total)") + ". The rest changed in the meantime."
     }
 
     // MARK: - Deleting once the pill is gone
@@ -310,16 +308,16 @@ extension AppState {
         let round = accountRound
         var waiting = contents, moved = 0
         selectedAssetIds.removeAll()
-        deleteLater(name, "Deleting \(name)" + (contents.isEmpty ? "" : " and \(Self.items(contents.count))"), hiding: [id]) { [self] in
+        deleteLater(name, "Deleting \(name)" + (contents.isEmpty ? "" : " and moving \(contents.count) to Trash"), hiding: [id]) { [self] in
             if !waiting.isEmpty {
                 let ids = waiting.filter(isCurrent)
                 guard !ids.contains(where: isBeingRemoved) else {
-                    throw DeletionProblem(errorDescription: "\(name) was kept, because some of its items are still being moved.")
+                    throw DeletionProblem(errorDescription: "\(name) was kept, because some of what's in it is still being moved.")
                 }
                 do {
                     if !ids.isEmpty { try await delete(ids, force: false) }
                 } catch {
-                    throw DeletionProblem(errorDescription: "\(name) was kept, because its items couldn't be moved to the trash: \(error.localizedDescription)")
+                    throw DeletionProblem(errorDescription: "\(name) was kept, because what's in it couldn't be moved to the trash: \(error.localizedDescription)")
                 }
                 (waiting, moved) = ([], ids.count)
             }
@@ -327,10 +325,10 @@ extension AppState {
             do {
                 try await apiClient.deleteAlbum(id: id)
             } catch where !contents.isEmpty {
-                throw DeletionProblem(errorDescription: "The items were moved to the trash, but \(name) couldn't be deleted: \(error.localizedDescription)")
+                throw DeletionProblem(errorDescription: "What was in it moved to the trash, but \(name) couldn't be deleted: \(error.localizedDescription)")
             }
             staleLists.insert(.albums)
-            return "Deleted \(name)" + (moved == 0 ? "" : " and moved \(Self.items(moved)) to Trash")
+            return "Deleted \(name)" + (moved == 0 ? "" : " and moved \(moved) to Trash")
         }
     }
 

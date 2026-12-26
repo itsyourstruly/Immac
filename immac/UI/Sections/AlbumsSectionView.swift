@@ -218,9 +218,7 @@ struct AlbumDetailView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .selectionBar(appState, assets: albumAssets, extra: canEdit ? SelectionBarExtra(
-            title: "Remove from Album", systemImage: "rectangle.stack.badge.minus"
-        ) { ids in Task { await remove(ids) } } : nil)
+        .selectionBar(appState, page: .album, assets: albumAssets, onRemoveFromAlbum: canEdit ? { ids in Task { await remove(ids) } } : nil)
         .pageBack(to: backTitle, in: appState, onBack: onBack)
         .toolbar {
             if !appState.isViewerVisible {

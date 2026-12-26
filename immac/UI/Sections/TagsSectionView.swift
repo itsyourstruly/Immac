@@ -101,7 +101,7 @@ struct TagsSectionView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .selectionBar(appState, assets: tagAssets)
+            .selectionBar(appState, page: .peopleAndTags, assets: tagAssets)
         }
         .onChange(of: selectedTag, initial: true) { appState.pageMemory.tag = selectedTag }
         .task(id: selectedTag?.id) {

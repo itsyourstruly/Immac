@@ -18,8 +18,8 @@ struct MembershipChange {
         let name = AppState.quoted(name), hasTag = kind == .tag
         if !added.isEmpty, !removed.isEmpty { return "Changed \(name)" }
         return added.isEmpty
-            ? "Removed \(hasTag ? "\(name) from " : "")\(AppState.items(removed.count))\(hasTag ? "" : " from \(name)")"
-            : "Added \(hasTag ? "\(name)" : AppState.items(added.count)) to \(hasTag ? AppState.items(added.count) : name)"
+            ? "Removed \(hasTag ? "\(name) from " : "")\(removed.count)\(hasTag ? "" : " from \(name)")"
+            : "Added \(hasTag ? "\(name)" : "\(added.count)") to \(hasTag ? "\(added.count)" : name)"
     }
 }
 

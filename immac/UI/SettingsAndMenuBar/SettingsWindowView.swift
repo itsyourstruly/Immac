@@ -40,7 +40,8 @@ struct SettingsWindowView: View {
                 .tabItem { Label("Account", systemImage: "person.circle") }
                 .tag(SettingsTab.account)
         }
-        .frame(width: 560, height: 460)
+        // Appearance has more to show than the others
+        .frame(width: 560, height: appState.settingsTab == .appearance ? 620 : 460)
         .padding(12)
     }
 }
@@ -663,6 +664,9 @@ private struct AppearanceSettingsTab: View {
 
             Toggle("Show Date on Scrollbar", isOn: $settings.showDateOnScrollbar)
             Toggle("Show Server Storage", isOn: $settings.showServerStorage)
+
+            Divider()
+            SelectionBarSettings(settings: settings)
         }
         .padding(16)
     }

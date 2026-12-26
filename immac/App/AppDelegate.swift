@@ -77,7 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         appState.uploadManager.enqueue(urls: urls)
-        appState.showToast("Uploading \(urls.count) item\(urls.count == 1 ? "" : "s") in background", icon: "arrow.up.circle", waits: true)
+        appState.showToast("Uploading \(urls.count) in background", icon: "arrow.up.circle", waits: true)
     }
 
     private func attach(appState: AppState) {

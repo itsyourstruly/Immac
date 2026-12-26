@@ -86,7 +86,7 @@ struct PeopleSectionView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .selectionBar(appState, assets: personAssets)
+                .selectionBar(appState, page: .peopleAndTags, assets: personAssets)
                 .pageBack(to: "People", in: appState) { [selectedPerson = $selectedPerson] in selectedPerson.wrappedValue = nil }
                 .toolbar {
                     if !appState.isViewerVisible {

@@ -102,7 +102,7 @@ struct DuplicatesSectionView: View {
         let trashIds = group.assets.map(\.id).filter { $0 != keepId }
         // When the server refuses, the group stays so it can be tried again
         if !trashIds.isEmpty, await !appState.moveToTrash(
-            ids: trashIds, message: "Kept 1 item and moved \(trashIds.count) to Trash",
+            ids: trashIds, message: "Kept 1 and moved \(trashIds.count) to Trash",
             alsoUndo: { [appState] in
                 // The group is gone once it was sorted out, so the photos are put together again
                 try? await appState.apiClient.bulkUpdateAssets(

@@ -4,6 +4,7 @@ struct TrashSectionView: View {
     @Bindable var appState: AppState
     private var trashedAssets: [AssetRecord] { appState.current(appState.trashedAssets, in: [.trash]) }
     @State private var confirmEmpty = false
+    @State private var confirmRestore = false
     /// Photos waiting for the person to confirm deleting them for good.
     @State private var pendingDeletion: [String] = []
     @State private var scrollY: CGFloat = 0
@@ -61,12 +62,12 @@ struct TrashSectionView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .selectionBar(appState, assets: trashedAssets, isTrash: true)
+        .selectionBar(appState, page: .trash, assets: trashedAssets) { pendingDeletion = $0 }
         .toolbar {
             if !appState.isViewerVisible, !trashedAssets.isEmpty {
                 ToolbarItem(placement: .primaryAction) {
-                    Button { [appState] in
-                        Task { await appState.restoreAllTrash() }
+                    Button { [isShown = $confirmRestore] in
+                        isShown.wrappedValue = true
                     } label: {
                         Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
                     }
@@ -93,6 +94,22 @@ struct TrashSectionView: View {
             }
         }
         .confirmsDeletion(of: $pendingDeletion, in: appState)
+        .background {
+            // On a view of its own, because one view shows only one dialog reliably
+            Color.clear
+                .confirmationDialog(
+                    trashedAssets.count == 1 ? "Restore 1 item?" : "Restore all \(trashedAssets.count.formatted()) items?",
+                    isPresented: $confirmRestore,
+                    titleVisibility: .visible
+                ) {
+                    Button("Restore All") {
+                        Task { await appState.restoreAllTrash() }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Everything in Trash goes back to where it was.")
+                }
+        }
         .confirmationDialog(
             "Empty Trash?",
             isPresented: $confirmEmpty,

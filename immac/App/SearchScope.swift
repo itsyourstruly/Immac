@@ -16,15 +16,15 @@ struct SearchScope {
     var prompt: String {
         switch kind {
         case .library: "Search Library"
-        case .favorites: "Search in Favorites"
-        case .albums: "Search in Albums"
-        case .shared: "Search in Shared"
+        case .favorites: "Search Favorites"
+        case .albums: "Search across Albums"
+        case .shared: "Search Shared"
         case .people: "Search People"
-        case .archive: "Search in Archive"
-        case .trash: "Search in Trash"
+        case .archive: "Search Archive"
+        case .trash: "Search Trash"
         case .album: "Search in Album"
-        case .person: "Search in Person"
-        case .tag: "Search in Tag"
+        case .person: "Search Person"
+        case .tag: "Search Tag"
         }
     }
 }

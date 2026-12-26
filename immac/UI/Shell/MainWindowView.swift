@@ -418,7 +418,9 @@ struct MainWindowView: View {
         } else {
             switch appState.selectedSection {
             case .library, .favorites:
-                gridWithOverlay(assets: appState.activeDisplayedGridAssets, isTrash: false)
+                gridWithOverlay(
+                    assets: appState.activeDisplayedGridAssets, isTrash: false, bar: appState.selectedSection == .favorites ? .favorites : .library
+                )
             case .albums:
                 AlbumsSectionView(appState: appState)
             case .shared:
@@ -447,7 +449,8 @@ struct MainWindowView: View {
     private var searchResults: some View {
         let scope = appState.searchScope
         let grid = gridWithOverlay(
-            assets: appState.activeDisplayedGridAssets, isTrash: scope.kind == .trash, isSearch: true, extra: resultsExtra(scope)
+            assets: appState.activeDisplayedGridAssets, isTrash: scope.kind == .trash, isSearch: true, bar: barPage(scope),
+            onRemoveFromAlbum: removal(from: scope)
         )
         if scope.kind == .album || scope.kind == .person {
             // Back to the open album or person, which the results have covered
@@ -457,20 +460,20 @@ struct MainWindowView: View {
         }
     }
 
-    /// What the page itself offers for its selected photos.
-    private func resultsExtra(_ scope: SearchScope) -> SelectionBarExtra? {
+    private func barPage(_ scope: SearchScope) -> SelectionBarPage {
         switch scope.kind {
-        case .archive where appState.capabilities.canUpdate:
-            SelectionBarExtra(title: "Unarchive", systemImage: "tray.and.arrow.up") { ids in
-                Task { await appState.moveAssets(ids: ids, to: .library) }
-            }
-        case .album where scope.canEdit:
-            SelectionBarExtra(title: "Remove from Album", systemImage: "rectangle.stack.badge.minus") { ids in
-                guard let id = scope.id else { return }
-                Task { _ = await appState.removeFromAlbum(id: id, assetIds: ids) }
-            }
-        default: nil
+        case .library: .library
+        case .favorites: .favorites
+        case .albums, .album, .shared: .album
+        case .people, .person, .tag: .peopleAndTags
+        case .archive: .archive
+        case .trash: .trash
         }
+    }
+
+    private func removal(from scope: SearchScope) -> (([String]) -> Void)? {
+        guard scope.kind == .album, scope.canEdit, let id = scope.id else { return nil }
+        return { ids in Task { _ = await appState.removeFromAlbum(id: id, assetIds: ids) } }
     }
 
     private func emptyTitle(isTrash: Bool, isSearch: Bool) -> String {
@@ -483,7 +486,9 @@ struct MainWindowView: View {
         return appState.selectedSection == .favorites ? "No Favorites" : "Library is Empty"
     }
 
-    private func gridWithOverlay(assets: [AssetRecord], isTrash: Bool, isSearch: Bool = false, extra: SelectionBarExtra? = nil) -> some View {
+    private func gridWithOverlay(
+        assets: [AssetRecord], isTrash: Bool, isSearch: Bool = false, bar: SelectionBarPage, onRemoveFromAlbum: (([String]) -> Void)? = nil
+    ) -> some View {
         ZStack {
             if assets.isEmpty {
                 EmptyPageView(emptyTitle(isTrash: isTrash, isSearch: isSearch))
@@ -558,7 +563,7 @@ struct MainWindowView: View {
                 )
             }
         }
-        .selectionBar(appState, assets: assets, isTrash: isTrash, extra: extra)
+        .selectionBar(appState, page: bar, assets: assets, onRemoveFromAlbum: onRemoveFromAlbum) { pendingDeletion = $0 }
         .confirmsDeletion(of: $pendingDeletion, in: appState)
     }
 

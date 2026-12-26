@@ -137,7 +137,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         dropView.onFilesDropped = { [weak self] urls in
             guard let self else { return }
             self.appState.uploadManager.enqueue(urls: urls)
-            self.appState.showToast("Uploading \(urls.count) item\(urls.count == 1 ? "" : "s") in background", icon: "arrow.up.circle", waits: true)
+            self.appState.showToast("Uploading \(urls.count) in background", icon: "arrow.up.circle", waits: true)
         }
         dropView.onDragHoverChanged = { [weak self] hovering in
             self?.isDropTarget = hovering

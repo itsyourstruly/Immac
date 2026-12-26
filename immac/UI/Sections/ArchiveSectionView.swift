@@ -60,9 +60,7 @@ struct ArchiveSectionView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .selectionBar(appState, assets: archivedAssets, extra: appState.capabilities.canUpdate ? SelectionBarExtra(
-            title: "Unarchive", systemImage: "tray.and.arrow.up"
-        ) { ids in Task { await appState.moveAssets(ids: ids, to: .library) } } : nil)
+        .selectionBar(appState, page: .archive, assets: archivedAssets)
         .task {
             await appState.refreshArchiveFromServer()
         }

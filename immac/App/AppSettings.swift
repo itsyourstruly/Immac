@@ -338,6 +338,32 @@ final class AppSettings {
         didSet { defaults.set(showServerStorage, forKey: Keys.showServerStorage) }
     }
 
+    /// Only pages whose bar was changed.
+    private var selectionBars: [String: SelectionBarLayout.Saved] {
+        didSet { defaults.set(try? JSONEncoder().encode(selectionBars), forKey: Keys.selectionBars) }
+    }
+
+    func selectionBar(of page: SelectionBarPage) -> SelectionBarLayout {
+        selectionBars[page.rawValue].map { SelectionBarLayout(page, saved: $0) } ?? SelectionBarLayout(page)
+    }
+
+    func setSelectionBar(_ layout: SelectionBarLayout, of page: SelectionBarPage) {
+        selectionBars[page.rawValue] = layout == SelectionBarLayout(page) ? nil : layout.saved
+    }
+
+    /// Whether other pages show the icons they have in common with this one differently.
+    func canApplySelectionBarToAll(from page: SelectionBarPage) -> Bool {
+        let layout = selectionBar(of: page)
+        return SelectionBarPage.allCases.contains { selectionBar(of: $0).matching(layout) != selectionBar(of: $0) }
+    }
+
+    func applySelectionBarToAll(from page: SelectionBarPage) {
+        let layout = selectionBar(of: page)
+        for other in SelectionBarPage.allCases where other != page {
+            setSelectionBar(selectionBar(of: other).matching(layout), of: other)
+        }
+    }
+
     /// The page chosen to open at launch. Use `resolvedDefaultPage`, since this one may have been turned off.
     var defaultPage: SidebarSection {
         didSet { defaults.set(defaultPage.rawValue, forKey: Keys.defaultPage) }
@@ -428,6 +454,7 @@ final class AppSettings {
         static let groupTitles = "pref.sidebarGroupTitles"
         static let showDateOnScrollbar = "pref.showDateOnScrollbar"
         static let showServerStorage = "pref.showServerStorage"
+        static let selectionBars = "pref.selectionBars"
         static let defaultPage = "pref.defaultPage"
         static let uploadAlbumMode = "pref.uploadAlbumMode"
         static let uploadAlbumId = "pref.uploadAlbumId"
@@ -494,6 +521,7 @@ final class AppSettings {
         self.groupTitles = defaults.dictionary(forKey: Keys.groupTitles) as? [String: String] ?? [:]
         self.showDateOnScrollbar = defaults.object(forKey: Keys.showDateOnScrollbar) as? Bool ?? true
         self.showServerStorage = defaults.object(forKey: Keys.showServerStorage) as? Bool ?? true
+        self.selectionBars = decoded([String: SelectionBarLayout.Saved].self, Keys.selectionBars) ?? [:]
         self.defaultPage = defaults.string(forKey: Keys.defaultPage).flatMap(SidebarSection.init) ?? .library
         self.uploadAlbumMode = defaults.string(forKey: Keys.uploadAlbumMode).flatMap(UploadAlbumMode.init) ?? .off
         self.uploadAlbumId = defaults.string(forKey: Keys.uploadAlbumId)

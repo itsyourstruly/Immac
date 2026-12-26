@@ -100,10 +100,10 @@ private struct ActionPill: View {
     private func label(icon: String) -> some View {
         HStack(spacing: 6) {
             Image(systemName: icon)
-                .foregroundStyle(icon == pill.icon ? color : AnyShapeStyle(.primary))
+                .foregroundStyle(icon == "arrow.uturn.backward" ? AnyShapeStyle(.blue) : icon == pill.icon ? color : AnyShapeStyle(.primary))
                 .frame(width: 16)
-                .contentTransition(.symbolEffect(.replace))
-                .animation(.easeOut(duration: 0.15), value: icon)
+                .contentTransition(.symbolEffect(.replace, options: .speed(4)))
+                .animation(.easeOut(duration: 0.1), value: icon)
             Text(pill.text)
         }
     }
