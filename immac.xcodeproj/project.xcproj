@@ -39,6 +39,13 @@
             "Core/Upload/StreamingUploadBuilder.swift",
           ],
         },
+        {
+          "target": "immacDock",
+          "inclusions": [
+            "Core/AppIcon/IconDrawing.swift",
+            "Core/AppIcon/IconStyle.swift",
+          ],
+        },
       ],
     }, {
       "kind": "folder",
@@ -55,11 +62,18 @@
         },
       ],
     }, {
+      "kind": "folder",
+      "path": "immacDock",
+      "target-membership": [
+        "immacDock",
+      ],
+    }, {
       "kind": "group",
       "name": "Products",
       "children": [
         { "path": "<PRODUCTS>/immac.app", "id": "F042B97A30DB1C1600B59314", "type": "wrapper.application", "index": false },
         { "path": "<PRODUCTS>/immacFinder.appex", "id": "F042B97A30DB1C1600B59315", "type": "wrapper.app-extension", "index": false, "target-membership": [ { "build-phase": "immac/copy/Embed Foundation Extensions", "code-sign-on-copy": true, "header-preservation": "remove-on-copy" } ] },
+        { "path": "<PRODUCTS>/immacDock.docktileplugin", "id": "F042B97A30DB1C1600B59316", "type": "wrapper.cfbundle", "index": false, "target-membership": [ { "build-phase": "immac/copy/Embed Dock Plug-in", "code-sign-on-copy": true, "header-preservation": "remove-on-copy" } ] },
       ],
     },
   ],
@@ -70,6 +84,7 @@
       "product": "Products/immac.app",
       "product-type": "application",
       "dependencies": [
+        "immacDock",
         "immacFinder",
       ],
       "build-phases": [
@@ -81,6 +96,11 @@
           "name": "Embed Foundation Extensions",
           "bundle-base-path": "plugins-directory",
         },
+        {
+          "kind": "copy",
+          "name": "Embed Dock Plug-in",
+          "bundle-base-path": "plugins-directory",
+        },
       ],
       "package-product-members": [
         {
@@ -90,9 +110,10 @@
         },
       ],
       "build-settings": {
-        "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon5",
+        "ASSETCATALOG_COMPILER_APPICON_NAME": "ImmacIcon",
         "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME": "AccentColor",
         "ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS": "YES",
+        "CODE_SIGN_ENTITLEMENTS": "immac.entitlements",
         "CODE_SIGN_STYLE": "Automatic",
         "COMBINE_HIDPI_IMAGES": "YES",
         "CURRENT_PROJECT_VERSION": "1",
@@ -166,6 +187,33 @@
         "SWIFT_EMIT_LOC_STRINGS": "YES",
         "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY": "YES",
         "SWIFT_VERSION": "6.0",
+      },
+    }, {
+      "name": "immacDock",
+      "id": "F042B97930DB1C1600B59316",
+      "product": "Products/immacDock.docktileplugin",
+      "product-type": "bundle",
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+        "resources",
+      ],
+      "build-settings": {
+        "CODE_SIGN_STYLE": "Automatic",
+        "CURRENT_PROJECT_VERSION": "1",
+        "DEVELOPMENT_TEAM": "674BLKXUR9",
+        "ENABLE_HARDENED_RUNTIME": "YES",
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "INFOPLIST_KEY_NSHumanReadableCopyright": "",
+        "INFOPLIST_KEY_NSPrincipalClass": "ImmacDockTilePlugIn",
+        "MARKETING_VERSION": "1.0",
+        "PRODUCT_BUNDLE_IDENTIFIER": "amo.immac.dock",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "SKIP_INSTALL": "YES",
+        "SWIFT_APPROACHABLE_CONCURRENCY": "YES",
+        "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY": "YES",
+        "SWIFT_VERSION": "6.0",
+        "WRAPPER_EXTENSION": "docktileplugin",
       },
     },
   ],

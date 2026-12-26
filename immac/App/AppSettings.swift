@@ -238,6 +238,11 @@ final class AppSettings {
 
     var isMenuBarIconShown: Bool { runInBackground && showMenuBarIcon }
 
+    /// The colors of the app icon.
+    var iconStyle: IconStyle {
+        didSet { defaults.set(iconStyle.rawValue, forKey: Keys.iconStyle) }
+    }
+
     /// Whether nothing at all shows that the app is running while its window is closed.
     var isInvisibleWhenClosed: Bool { runInBackground && hideDockIcon && !showMenuBarIcon }
 
@@ -433,6 +438,7 @@ final class AppSettings {
         static let finderFolders = "pref.finderFolders"
         static let allowDeletionInFinder = "pref.allowDeletionInFinder"
         static let showMenuBarIcon = "pref.showMenuBarIcon"
+        static let iconStyle = "pref.iconStyle"
         static let hideDockIcon = "pref.hideDockIcon"
         static let dropPopupEnabled = "pref.dropPopupEnabled"
         static let dropPopupTrigger = "pref.dropPopupTrigger"
@@ -483,6 +489,7 @@ final class AppSettings {
         self.finderFolders = defaults.string(forKey: Keys.finderFolders).flatMap(FinderFolders.init) ?? .months
         self.allowDeletionInFinder = defaults.object(forKey: Keys.allowDeletionInFinder) as? Bool ?? false
         self.showMenuBarIcon = defaults.object(forKey: Keys.showMenuBarIcon) as? Bool ?? true
+        self.iconStyle = defaults.string(forKey: Keys.iconStyle).flatMap(IconStyle.init) ?? .standard
         self.hideDockIcon = defaults.object(forKey: Keys.hideDockIcon) as? Bool ?? false
         self.dropPopupEnabled = defaults.object(forKey: Keys.dropPopupEnabled) as? Bool ?? false
         self.dropPopupTrigger = defaults.string(forKey: Keys.dropPopupTrigger).flatMap(DropPopupTrigger.init) ?? .approaching

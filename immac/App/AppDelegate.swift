@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowOpenObserver: NSObjectProtocol?
     private var activeObserver: NSObjectProtocol?
     private var dropPopup: DropPopupController?
+    private var appIcon: AppIconController?
     private var launchState: AppState?
     private var hasLaunched = false
     private var startsInMenuBar = false
@@ -84,6 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard self.appState == nil else { return }
         self.appState = appState
 
+        appIcon = AppIconController(settings: appState.settings)
         statusBarController = StatusBarController(
             appState: appState,
             onOpenWindow: { [weak self] in self?.showMainWindow() },

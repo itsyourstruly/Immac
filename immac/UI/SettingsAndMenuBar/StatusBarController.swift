@@ -70,7 +70,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var failures = UploadFailures()
     private var knownFailedDownloads = 0
     private var isDisconnected = false
-    /// How full the photo is shown, which follows the transfers in small steps.
+    /// How far the blades are filled, which follows the transfers in small steps.
     private var fillStep = 0
     private var isDropTarget = false
     private var news = LibraryNews()
@@ -216,7 +216,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Short interruptions aren't worth a badge.
+    /// Short interruptions aren't worth showing.
     private func followConnection(isLost: Bool) {
         if !isLost {
             disconnectTask?.cancel()
@@ -344,7 +344,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         if fillStep == 0 { fillStep = MenuBarIcon.step(for: 0) }
         guard fillStep < target, fillTask == nil else { return }
         fillTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(40))
+            try? await Task.sleep(for: .milliseconds(20))
             guard !Task.isCancelled, let self else { return }
             self.fillTask = nil
             if self.fillStep > 0 { self.fillStep += 1 }

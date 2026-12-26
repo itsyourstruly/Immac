@@ -7,6 +7,8 @@
 		<key>MallocSpaceEfficient</key>
 		<string>1</string>
 	</dict>
+	<key>NSDockTilePlugIn</key>
+	<string>immacDock.docktileplugin</string>
 	<key>NSServices</key>
 	<array>
 		<dict>

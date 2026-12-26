@@ -41,7 +41,7 @@ struct SettingsWindowView: View {
                 .tag(SettingsTab.account)
         }
         // Appearance has more to show than the others
-        .frame(width: 560, height: appState.settingsTab == .appearance ? 620 : 460)
+        .frame(width: 560, height: appState.settingsTab == .appearance ? 660 : 460)
         .padding(12)
     }
 }
@@ -617,6 +617,43 @@ private struct FolderSettingsTab: View {
     }
 }
 
+/// Lists every app icon as a picture with its name.
+private struct AppIconPicker: View {
+    @Binding var style: IconStyle
+    /// Only read so the pictures are drawn again when the Mac turns light or dark.
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        _ = colorScheme
+        let isDark = IconTheme.isDark
+        return HStack(spacing: 8) {
+            Text("App Icon")
+            Menu {
+                Picker("App Icon", selection: $style) {
+                    ForEach(IconStyle.allCases) { style in
+                        Label {
+                            Text(style.label)
+                        } icon: {
+                            Image(nsImage: style.image(size: 32, isDark: isDark, isFullSize: true))
+                        }
+                        .tag(style)
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } label: {
+                Label {
+                    Text(style.label)
+                } icon: {
+                    Image(nsImage: style.image(size: 16, isDark: isDark, isFullSize: true))
+                }
+            }
+            .labelStyle(.titleAndIcon)
+            .fixedSize()
+        }
+    }
+}
+
 private struct AppearanceSettingsTab: View {
     @Bindable var appState: AppState
 
@@ -630,6 +667,9 @@ private struct AppearanceSettingsTab: View {
     var body: some View {
         @Bindable var settings = appState.settings
         VStack(alignment: .leading, spacing: 10) {
+            AppIconPicker(style: $settings.iconStyle)
+            Divider()
+
             Text("Sidebar")
                 .font(.headline)
             Text("Drag to reorder. Pages below \(settings.title(of: .explore)) or \(settings.title(of: .utilities)) are grouped under that heading. Double-click a heading to rename it.")
