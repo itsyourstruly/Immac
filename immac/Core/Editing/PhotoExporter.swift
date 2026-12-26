@@ -68,7 +68,7 @@ enum PhotoExporter {
         if !isRaw, !isTransparent, var hdr = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true]), hdr.contentHeadroom > 1 {
             if !edit.repairs.isEmpty { hdr = try await PhotoRepairer(hdr, context: context).image(with: edit.repairs) }
             // Filters drop the headroom, and without it the file would be written without HDR.
-            options[.hdrImage] = apply(edit, to: hdr, marks: marks, mask: mask).settingContentHeadroom(hdr.contentHeadroom)
+            options[.hdrImage] = apply(edit, to: hdr, marks: marks, mask: mask).withHeadroom(hdr.contentHeadroom, context: context)
         }
         let colorSpace = photo.colorSpace.flatMap { $0.model == .rgb && $0.supportsOutput ? $0 : nil }
             ?? CGColorSpace(name: isRaw ? CGColorSpace.displayP3 : CGColorSpace.sRGB)!
@@ -182,5 +182,17 @@ enum PhotoExporter {
     private static func hasTransparency(_ source: CGImageSource) -> Bool {
         let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         return properties?[kCGImagePropertyHasAlpha] as? Bool ?? false
+    }
+}
+
+extension CIImage {
+    /// Says how much brighter than white the image gets. Before macOS 26 that can only be said when an image is created,
+    /// so HDR images are drawn into a new one there. Others don't need it.
+    func withHeadroom(_ headroom: Float, context: CIContext) -> CIImage {
+        if #available(macOS 26.0, *) { return settingContentHeadroom(headroom) }
+        guard headroom > 1, let space = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3),
+              let drawn = context.createCGImage(self, from: extent, format: .RGBAh, colorSpace: space) else { return self }
+        return CIImage(cgImage: drawn, options: [.contentHeadroom: headroom])
+            .transformed(by: CGAffineTransform(translationX: extent.minX, y: extent.minY))
     }
 }

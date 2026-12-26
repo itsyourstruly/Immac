@@ -87,7 +87,7 @@ struct PhotoCropView: View {
                         .padding(.horizontal, 24)
                         .padding(.bottom, 18)
                         .disabled(session.isSaving)
-                } else if session.isMarkingUp, let canvas = session.markupCanvas {
+                } else if #available(macOS 26.0, *), session.isMarkingUp, let canvas = session.markupCanvas as? PhotoMarkupCanvas {
                     PhotoMarkupBar(session: session, canvas: canvas)
                         .padding(.bottom, 18)
                         .disabled(session.isSaving)
@@ -103,7 +103,7 @@ struct PhotoCropView: View {
             // Above all else, as macOS gives no clicks to the canvas where anything is drawn over it, not even
             // something that lets clicks through, like the dimmed area around the crop.
             .overlay(alignment: .topLeading) {
-                if session.isMarkingUp, let canvas = session.markupCanvas {
+                if #available(macOS 26.0, *), session.isMarkingUp, let canvas = session.markupCanvas as? PhotoMarkupCanvas {
                     PhotoMarkupCanvasView(canvas: canvas, session: session, stage: area)
                         .frame(width: area.width, height: area.height)
                         .opacity(session.isComparing || !session.isCanvasReady ? 0 : 1)

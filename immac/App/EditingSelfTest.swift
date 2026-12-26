@@ -12,7 +12,7 @@ enum EditingSelfTest {
 
     static func run(check: (Bool, String) -> Void) async {
         do {
-            try await checkMarks(check: check)
+            if #available(macOS 26.0, *) { try await checkMarks(check: check) }
             try await checkBackground(check: check)
             try await checkRepairs(check: check)
         } catch {
@@ -108,6 +108,7 @@ enum EditingSelfTest {
 
     // MARK: Marks
 
+    @available(macOS 26.0, *)
     private static func checkMarks(check: (Bool, String) -> Void) async throws {
         // On the canvas of 1000 x 750: a red square at the top left and an arrow near the bottom
         let canvas = PhotoMarkup.canvas(for: size)

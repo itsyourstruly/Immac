@@ -74,7 +74,7 @@ struct TrashSectionView: View {
                     .help("Restore All")
                     .disabled(!appState.capabilities.canDelete)
                 }
-                .sharedBackgroundVisibility(.hidden)
+                .withoutGlass()
 
                 ToolbarItem(placement: .primaryAction) {
                     Button(role: .destructive) { [isShown = $confirmEmpty] in
@@ -90,7 +90,7 @@ struct TrashSectionView: View {
                     .help("Empty Trash")
                     .disabled(!appState.capabilities.canDelete)
                 }
-                .sharedBackgroundVisibility(.hidden)
+                .withoutGlass()
             }
         }
         .confirmsDeletion(of: $pendingDeletion, in: appState)

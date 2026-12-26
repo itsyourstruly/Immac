@@ -184,7 +184,7 @@ struct SharedSectionView: View {
                     }
                     .help(tab.rawValue)
                 }
-                .sharedBackgroundVisibility(.hidden)
+                .withoutGlass()
             }
         }
     }

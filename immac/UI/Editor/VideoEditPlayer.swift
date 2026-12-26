@@ -73,8 +73,14 @@ final class VideoEditPlayer {
                 shown = color
                 var composition: AVVideoComposition?
                 if !color.isNeutral {
-                    composition = try? await AVVideoComposition(applyingFiltersTo: asset) { request in
-                        AVCIImageFilteringResult(resultImage: color.apply(to: request.sourceImage))
+                    if #available(macOS 26.0, *) {
+                        composition = try? await AVVideoComposition(applyingFiltersTo: asset) { request in
+                            AVCIImageFilteringResult(resultImage: color.apply(to: request.sourceImage))
+                        }
+                    } else {
+                        composition = try? await AVVideoComposition.videoComposition(with: asset) { request in
+                            request.finish(with: color.apply(to: request.sourceImage), context: nil)
+                        }
                     }
                 }
                 player.currentItem?.videoComposition = composition
@@ -227,7 +233,7 @@ struct VideoTrimBar: View {
         .padding(.horizontal, 12)
         .frame(height: PhotoCropView.barHeight)
         .frame(maxWidth: 720)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .barBackground(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private var range: ClosedRange<Double> { session.edit.clip.range(in: video.duration) }

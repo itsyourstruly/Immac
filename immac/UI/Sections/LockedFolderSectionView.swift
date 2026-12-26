@@ -80,7 +80,7 @@ struct LockedFolderSectionView: View {
                             }
                             .help("Lock")
                         }
-                        .sharedBackgroundVisibility(.hidden)
+                        .withoutGlass()
                     }
                 }
             } else {

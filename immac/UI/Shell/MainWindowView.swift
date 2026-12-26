@@ -110,7 +110,7 @@ struct MainWindowView: View {
                             }
                             .help("Back to \(back.title)")
                         }
-                        .sharedBackgroundVisibility(.hidden)
+                        .withoutGlass()
                     }
 
                     ToolbarItem(placement: .navigation) {
@@ -124,7 +124,7 @@ struct MainWindowView: View {
                             GridViewOptionsPopover(settings: appState.settings)
                         }
                     }
-                    .sharedBackgroundVisibility(.hidden)
+                    .withoutGlass()
                 }
 
                 // Context-aware toolbar buttons: swap in-place without moving the search bar or other titlebar items.
@@ -137,7 +137,7 @@ struct MainWindowView: View {
                         }
                         .help("Back to Grid (Esc)")
                     }
-                    .sharedBackgroundVisibility(.hidden)
+                    .withoutGlass()
 
                     ToolbarItem(placement: .primaryAction) {
                         Button {
@@ -149,7 +149,7 @@ struct MainWindowView: View {
                         .help("Favorite (F)")
                         .disabled(!appState.capabilities.canUpdate || appState.photoEditor != nil)
                     }
-                    .sharedBackgroundVisibility(.hidden)
+                    .withoutGlass()
 
                     ToolbarItem(placement: .primaryAction) {
                         Button {
@@ -161,7 +161,7 @@ struct MainWindowView: View {
                         .disabled(appState.photoEditor != nil)
                         .background(AnchorViewProbe { viewerShareAnchor = $0 })
                     }
-                    .sharedBackgroundVisibility(.hidden)
+                    .withoutGlass()
 
                     ToolbarItem(placement: .primaryAction) {
                         Button {
@@ -184,7 +184,7 @@ struct MainWindowView: View {
                             )
                         }
                     }
-                    .sharedBackgroundVisibility(.hidden)
+                    .withoutGlass()
 
                     ToolbarItem(placement: .primaryAction) {
                         let obstacle = appState.editingObstacle(for: asset)
@@ -197,7 +197,7 @@ struct MainWindowView: View {
                         .help(obstacle ?? "Edit")
                         .disabled(obstacle != nil && appState.photoEditor == nil)
                     }
-                    .sharedBackgroundVisibility(.hidden)
+                    .withoutGlass()
 
                     ToolbarItem(placement: .primaryAction) {
                         Button {
@@ -210,7 +210,7 @@ struct MainWindowView: View {
                         }
                         .help("Info (I)")
                     }
-                    .sharedBackgroundVisibility(.hidden)
+                    .withoutGlass()
 
                     ToolbarItem(placement: .primaryAction) {
                         Button(role: .destructive) {
@@ -221,14 +221,14 @@ struct MainWindowView: View {
                         .help("Move to Trash (Delete)")
                         .disabled(!appState.capabilities.canDelete || appState.photoEditor != nil || appState.isBeingRemoved(asset.id))
                     }
-                    .sharedBackgroundVisibility(.hidden)
+                    .withoutGlass()
                 } else {
                     // Without something in the middle, macOS puts a page's buttons at the left. Albums and people have their name there.
                     if appState.pageBack == nil || appState.isShowingResults {
                         ToolbarItem(placement: .principal) {
                             Color.clear.frame(width: 1, height: 1).accessibilityHidden(true)
                         }
-                        .sharedBackgroundVisibility(.hidden)
+                        .withoutGlass()
                     }
 
                     ToolbarItem(placement: .navigation) {
@@ -239,7 +239,7 @@ struct MainWindowView: View {
                         }
                         .help(appState.syncProblem.map { "Couldn't sync: \($0)\nClick to sync again (⌘R)" } ?? "Sync Library (⌘R)")
                     }
-                    .sharedBackgroundVisibility(.hidden)
+                    .withoutGlass()
 
                     ToolbarItem(placement: .navigation) {
                         UploadToolbarButton(
@@ -256,7 +256,7 @@ struct MainWindowView: View {
                             }
                         )
                     }
-                    .sharedBackgroundVisibility(.hidden)
+                    .withoutGlass()
                 }
             }
         }
@@ -817,6 +817,7 @@ private struct SidePanel: View {
 
     /// Stays in the panel while it slides away.
     @State private var last: Content?
+    @Environment(SidePanelBar.self) private var bar
 
     private static let widthKey = "sidePanelWidth"
 
@@ -828,16 +829,22 @@ private struct SidePanel: View {
 
     static func save(width: CGFloat) { UserDefaults.standard.set(Double(width), forKey: widthKey) }
 
+    /// The editing tools begin at the top of the window. In full screen the toolbar would lie on them.
+    private var isNextToToolbar: Bool {
+        if case .edit = current ?? last { !bar.isFullScreen } else { false }
+    }
+
     private var current: Content? {
         if appState.showInspector, let asset = appState.currentViewerAsset { return .info(asset) }
         return appState.photoEditor.map { .edit($0) }
     }
 
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
+            if !isNextToToolbar { WindowDragArea().frame(height: bar.height) }
             switch current ?? last {
             case let .info(asset): AssetInfoInspectorView(asset: asset, appState: appState)
-            case let .edit(session): PhotoEditSidebar(session: session, appState: appState)
+            case let .edit(session): PhotoEditSidebar(session: session, appState: appState, titlebarHeight: isNextToToolbar ? bar.height : nil)
             case nil: Color.clear
             }
         }

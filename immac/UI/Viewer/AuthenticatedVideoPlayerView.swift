@@ -157,7 +157,7 @@ struct AuthenticatedVideoPlayerView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .frame(maxWidth: 420)
-        .glassEffect(.regular, in: Capsule())
+        .barBackground(in: Capsule())
         .onHover { hovering in
             isHoveringControls = hovering
             if hovering {

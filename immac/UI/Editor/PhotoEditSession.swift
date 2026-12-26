@@ -44,7 +44,7 @@ final class PhotoEditSession {
 
     /// Whether the photo is being drawn on, instead of cropped.
     private(set) var isMarkingUp = false
-    private(set) var markupCanvas: PhotoMarkupCanvas?
+    private(set) var markupCanvas: (any MarkupCanvas)?
     /// Whether the canvas has started and lies exactly over the photo. Until then the marks are drawn without it.
     private(set) var isCanvasReady = false
     /// Tools or a timeline below the photo.
@@ -58,7 +58,6 @@ final class PhotoEditSession {
     private(set) var isFindingSubjects = false
     /// What went wrong when the background was to be removed.
     private(set) var backgroundProblem: String?
-    var isBackgroundOpen = false
     @ObservationIgnored private var lastBackgroundColor = Date.distantPast
 
     /// The photo with its color changes and without its background, or nil when it is as it was taken.
@@ -92,6 +91,10 @@ final class PhotoEditSession {
     private(set) var isTall = false
     private var undoSteps: [PhotoEdit] = []
     private var redoSteps: [PhotoEdit] = []
+
+    /// The open sections of tools. Here rather than in the sidebar, so they stay open while the info is shown instead.
+    var openSections: Set<ToolSection> = []
+    enum ToolSection { case rotate, speed, filters, adjust }
 
     var isComparing = false { didSet { refreshVideo() } }
     var isConfirmingDiscard = false
@@ -241,10 +244,10 @@ final class PhotoEditSession {
     var canTurn: Bool { edit.markup == nil || PhotoMarkup.canMove }
 
     func setMarkingUp(_ isOn: Bool) {
-        guard isReady, video == nil, isOn != isMarkingUp else { return }
+        guard PhotoMarkup.isAvailable, isReady, video == nil, isOn != isMarkingUp else { return }
         if isOn {
             isRepairing = false
-            if markupCanvas == nil { markupCanvas = PhotoMarkupCanvas(session: self) }
+            if #available(macOS 26.0, *), markupCanvas == nil { markupCanvas = PhotoMarkupCanvas(session: self) }
             withAnimation(Self.barAnimation) { isMarkingUp = true }
         } else {
             Task {
@@ -383,7 +386,7 @@ final class PhotoEditSession {
 
     /// Whether clicking the photo includes subjects or leaves them out.
     var canPickSubjects: Bool {
-        isBackgroundOpen && !isMarkingUp && !isRepairing && !isSaving && edit.background != nil && (subjects?.all.count ?? 0) > 1
+        !isMarkingUp && !isRepairing && !isSaving && edit.background != nil && (subjects?.all.count ?? 0) > 1
     }
 
     /// `point` is a fraction of the turned photo's frame.

@@ -46,7 +46,7 @@ actor PhotoRepairer {
         return done.flatMap(\.patches).reduce(photo) { $1.composited(over: $0) }
             .cropped(to: photo.extent)
             // Lost by drawing over it, and colors need it for HDR
-            .settingContentHeadroom(photo.contentHeadroom)
+            .withHeadroom(photo.contentHeadroom, context: context)
     }
 
     /// The repaired photo for the screen.

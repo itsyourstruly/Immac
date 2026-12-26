@@ -74,7 +74,7 @@ struct DuplicatesSectionView: View {
                     }
                     .help("Look for Duplicates Again")
                 }
-                .sharedBackgroundVisibility(.hidden)
+                .withoutGlass()
             }
         }
         .task(id: [round, appState.duplicatesRevision]) {

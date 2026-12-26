@@ -435,19 +435,32 @@ private final class SidePanelPage: NSViewController {
     required init?(coder: NSCoder) { nil }
 }
 
-/// What the panel shows, below a strip as high as the toolbar.
+/// The part of the panel that lies next to the toolbar.
+@Observable
+@MainActor
+final class SidePanelBar {
+    fileprivate(set) var height: CGFloat = 52
+    /// The toolbar is in a window of its own then, above this one.
+    fileprivate(set) var isFullScreen = false
+}
+
+/// What the panel shows, from the top of the window on. The content keeps the strip next to the toolbar free where it needs to.
 private final class SidePanelContent: NSView {
-    private let hosting: NSHostingView<AnyView>
-    private let titlebar = SidePanelTitlebar()
+    /// Otherwise pressing something next to the toolbar could move the window.
+    private final class Hosting: NSHostingView<AnyView> {
+        override var mouseDownCanMoveWindow: Bool { false }
+    }
+
+    private let hosting: Hosting
+    private let bar = SidePanelBar()
 
     init(_ content: AnyView) {
-        hosting = NSHostingView(rootView: content)
+        hosting = Hosting(rootView: AnyView(content.environment(bar)))
         super.init(frame: .zero)
-        // The strip is kept free here, as the panel isn't part of the window's content
+        // The panel isn't part of the window's content, so the strip isn't known here
         hosting.safeAreaRegions = []
         hosting.sizingOptions = []
         addSubview(hosting)
-        addSubview(titlebar)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -455,10 +468,18 @@ private final class SidePanelContent: NSView {
     override func layout() {
         super.layout()
         let end = window?.contentLayoutRect.maxY ?? bounds.height
-        let height = min(max(0, convert(NSPoint(x: 0, y: end), from: nil).y), bounds.height)
-        hosting.frame = NSRect(x: 0, y: 0, width: bounds.width, height: height)
-        titlebar.frame = NSRect(x: 0, y: height, width: bounds.width, height: bounds.height - height)
+        let height = bounds.height - min(max(0, convert(NSPoint(x: 0, y: end), from: nil).y), bounds.height)
+        let isFullScreen = window?.styleMask.contains(.fullScreen) == true
+        if window != nil, bar.height != height { bar.height = height }
+        if bar.isFullScreen != isFullScreen { bar.isFullScreen = isFullScreen }
+        hosting.frame = bounds
     }
+}
+
+/// Moves the window, like the toolbar.
+struct WindowDragArea: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { SidePanelTitlebar() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
 /// The top of the panel moves the window, like the toolbar next to it.

@@ -706,7 +706,7 @@ private struct DropPopupView: View {
         icon
             .symbolRenderingMode(.palette)
             .frame(width: DropPopupLayout.diameter, height: DropPopupLayout.diameter)
-            .glassEffect(.regular, in: .circle)
+            .barBackground(in: Circle(), isAlwaysDark: true)
             .scaleEffect(model.state == .target(isHovering: true) ? 1.12 : 1)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .animation(.snappy(duration: 0.2), value: model.state)
@@ -734,11 +734,28 @@ private struct DropPopupView: View {
         }
     }
 
+    @ViewBuilder
     private func progressRing(_ value: Double, color: Color) -> some View {
-        Image(systemName: "arrow.up.circle", variableValue: value)
-            .symbolVariableValueMode(.draw)
-            .font(.system(size: 36))
-            .foregroundStyle(.white, color)
+        if #available(macOS 26.0, *) {
+            Image(systemName: "arrow.up.circle", variableValue: value)
+                .symbolVariableValueMode(.draw)
+                .font(.system(size: 36))
+                .foregroundStyle(.white, color)
+                .animation(.linear(duration: 0.2), value: value)
+        } else {
+            // Symbols can't draw their own circle in part yet
+            ZStack {
+                Circle().stroke(color.opacity(0.3), lineWidth: 3)
+                Circle()
+                    .trim(from: 0, to: value)
+                    .stroke(color, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 34, height: 34)
             .animation(.linear(duration: 0.2), value: value)
+        }
     }
 }

@@ -3,10 +3,20 @@ import PaperKit
 import PencilKit
 import SwiftUI
 
+/// The part of the drawing canvas that the editor needs on every macOS. There is a canvas from macOS 26 on.
+@MainActor
+protocol MarkupCanvas: AnyObject {
+    /// Whether keys go to the canvas, for example while typing text.
+    var hasFocus: Bool { get }
+    /// Ends typing and waits for the last change to arrive.
+    func finish() async
+}
+
 /// Apple's drawing canvas and its tools for one photo. macOS may run the canvas in a process of its own, so changes
 /// arrive a moment later, and its scrolling and keys may not pass through the app.
+@available(macOS 26.0, *)
 @MainActor
-final class PhotoMarkupCanvas {
+final class PhotoMarkupCanvas: MarkupCanvas {
     private unowned let session: PhotoEditSession
     let view = PhotoMarkupHostView()
     let toolbar: MarkupToolbarViewController
@@ -47,7 +57,6 @@ final class PhotoMarkupCanvas {
         canvas.indirectPointerTouchMode = .drawing
     }
 
-    /// Whether keys go to the canvas, for example while typing text.
     var hasFocus: Bool {
         guard let focused = view.window?.firstResponder as? NSView else { return false }
         return focused.isDescendant(of: view)
@@ -111,7 +120,6 @@ final class PhotoMarkupCanvas {
         return true
     }
 
-    /// Ends typing and waits for the last change to arrive.
     func finish() async {
         if hasFocus { view.window?.makeFirstResponder(nil) }
         try? await Task.sleep(for: .milliseconds(150))
@@ -187,6 +195,7 @@ final class PhotoMarkupCanvas {
     }
 }
 
+@available(macOS 26.0, *)
 extension PhotoMarkupCanvas: @MainActor PaperMarkupViewController.Delegate {
     func paperMarkupViewControllerDidChangeMarkup(_ paperMarkupViewController: PaperMarkupViewController) {
         collect()
@@ -219,6 +228,7 @@ final class PhotoEditUndoManager: UndoManager {
     override func redo() { session?.redo() }
 }
 
+@available(macOS 26.0, *)
 struct PhotoMarkupCanvasView: NSViewRepresentable {
     let canvas: PhotoMarkupCanvas
     let session: PhotoEditSession
@@ -245,6 +255,7 @@ struct PhotoMarkupCanvasView: NSViewRepresentable {
 }
 
 /// Apple's drawing tools below the photo, where videos have their timeline.
+@available(macOS 26.0, *)
 struct PhotoMarkupBar: View {
     let session: PhotoEditSession
     let canvas: PhotoMarkupCanvas
@@ -261,10 +272,11 @@ struct PhotoMarkupBar: View {
         }
         .padding(.horizontal, 12)
         .frame(height: PhotoCropView.barHeight)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .barBackground(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
 
+@available(macOS 26.0, *)
 private struct PhotoMarkupToolbar: NSViewRepresentable {
     let canvas: PhotoMarkupCanvas
 

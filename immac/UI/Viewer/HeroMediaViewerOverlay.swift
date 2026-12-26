@@ -1229,9 +1229,9 @@ private struct ViewerStepButton: View {
                 // Only the glass changes size, so the icon stays exactly where it is
                 Color.clear
                     .frame(width: isExpanded ? 64 : 28, height: isExpanded ? 60 : 28)
-                    .glassEffect(
-                        .regular.interactive(),
-                        in: RoundedRectangle(cornerRadius: isExpanded ? 18 : 14, style: .continuous)
+                    .barBackground(
+                        in: RoundedRectangle(cornerRadius: isExpanded ? 18 : 14, style: .continuous),
+                        isInteractive: true
                     )
                     .animation(.spring(duration: 0.26, bounce: 0.15), value: isExpanded)
                 Image(systemName: systemImage)

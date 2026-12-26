@@ -70,7 +70,7 @@ struct MorphingToolbarView: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .glassEffect(.regular, in: Capsule())
+            .barBackground(in: Capsule())
         }
     }
 }

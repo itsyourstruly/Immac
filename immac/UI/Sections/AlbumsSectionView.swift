@@ -59,7 +59,7 @@ struct AlbumsSectionView: View {
                             }
                             .help("New Album")
                         }
-                        .sharedBackgroundVisibility(.hidden)
+                        .withoutGlass()
                     }
                 }
             }
@@ -226,7 +226,7 @@ struct AlbumDetailView: View {
                     PageName(name: album.albumName)
                         .help(album.description.flatMap { $0.isEmpty ? nil : $0 } ?? album.albumName)
                 }
-                .sharedBackgroundVisibility(.hidden)
+                .withoutGlass()
 
                 if canEdit {
                     ToolbarItem(placement: .primaryAction) {
@@ -240,7 +240,7 @@ struct AlbumDetailView: View {
                         }
                         .help("Edit Album")
                     }
-                    .sharedBackgroundVisibility(.hidden)
+                    .withoutGlass()
                 }
 
                 if isOwner {
@@ -253,7 +253,7 @@ struct AlbumDetailView: View {
                         }
                         .help("Delete Album")
                     }
-                    .sharedBackgroundVisibility(.hidden)
+                    .withoutGlass()
                 }
             }
         }

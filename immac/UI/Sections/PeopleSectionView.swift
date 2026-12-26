@@ -101,7 +101,7 @@ struct PeopleSectionView: View {
                             .buttonStyle(.plain)
                             .help("Rename")
                         }
-                        .sharedBackgroundVisibility(.hidden)
+                        .withoutGlass()
                     }
                 }
                 .alert("Name This Person", isPresented: $isRenaming) {
@@ -164,7 +164,7 @@ struct PeopleSectionView: View {
                                 }
                                 .help("Cancel")
                             }
-                            .sharedBackgroundVisibility(.hidden)
+                            .withoutGlass()
 
                             ToolbarItem(placement: .primaryAction) {
                                 Button { isChoosingName = true } label: {
@@ -173,7 +173,7 @@ struct PeopleSectionView: View {
                                 .help(mergeSelection.count < 2 ? "Pick two or more people" : "Merge \(mergeSelection.count) People")
                                 .disabled(mergeSelection.count < 2)
                             }
-                            .sharedBackgroundVisibility(.hidden)
+                            .withoutGlass()
                         } else {
                             ToolbarItem(placement: .primaryAction) {
                                 Button { isMerging = true } label: {
@@ -182,7 +182,7 @@ struct PeopleSectionView: View {
                                 .help("Merge People")
                                 .disabled(appState.people.count < 2)
                             }
-                            .sharedBackgroundVisibility(.hidden)
+                            .withoutGlass()
                         }
                     }
                 }

@@ -90,7 +90,7 @@ struct SelectionBarFrame<Icons: View, Close: View>: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .glassEffect(.regular, in: Capsule())
+        .barBackground(in: Capsule())
         .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
     }
 }
@@ -116,7 +116,7 @@ struct SelectionBarIcon: View {
         case .lock: HoverIcon(name: "lock", first: .red)
         case .unlock: HoverIcon(name: "lock.open", first: .red)
         case .unarchive: HoverIcon(name: "tray.and.arrow.up", first: .red)
-        case .removeFromAlbum: HoverIcon(name: "rectangle.stack.slash", first: .red)
+        case .removeFromAlbum: HoverIcon(name: SystemSymbol.removeFromAlbum, first: .red)
         case .addToAlbum: HoverIcon(name: "rectangle.stack.badge.plus", first: .blue)
         case .tag: HoverIcon(name: "tag", first: .blue)
         case .download: HoverIcon(name: "arrow.down.circle", second: .blue)

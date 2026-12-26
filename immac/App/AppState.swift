@@ -1898,7 +1898,7 @@ final class AppState {
             let change = MembershipChange(kind: .album, id: id, name: album?.albumName ?? "the album", removed: removed, cover: album?.albumThumbnailAssetId)
             showToast(
                 removed.count == ids.count ? change.text : "Removed \(removed.count) of \(ids.count). Immich refused the others.",
-                icon: "rectangle.stack.slash", undo: removed.isEmpty ? nil : undoStep("Remove from Album", for: [change])
+                icon: SystemSymbol.removeFromAlbum, undo: removed.isEmpty ? nil : undoStep("Remove from Album", for: [change])
             )
             return removed
         } catch {

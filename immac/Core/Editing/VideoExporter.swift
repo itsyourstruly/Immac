@@ -114,26 +114,46 @@ enum VideoExporter {
             let edited = PhotoExporter.apply(picture, to: blank).extent
             // Video sides have to be even.
             let output = CGSize(width: max(2, (edited.width / 2).rounded(.down) * 2), height: max(2, (edited.height / 2).rounded(.down) * 2))
-            let filtered = try await AVVideoComposition(applyingFiltersTo: composition) { [picture] request in
-                let image = PhotoExporter.apply(picture, to: request.sourceImage)
-                return AVCIImageFilteringResult(resultImage: image.cropped(to: CGRect(origin: .zero, size: output)))
-            }
-            var change = AVVideoComposition.Configuration(
-                customVideoCompositorClass: filtered.customVideoCompositorClass, frameDuration: filtered.frameDuration,
-                instructions: filtered.instructions, renderSize: output, sourceTrackIDForFrameTiming: filtered.sourceTrackIDForFrameTiming
-            )
             // Keep HDR video HDR.
             func color(_ key: CFString) -> String? {
                 format.flatMap { CMFormatDescriptionGetExtension($0, extensionKey: key) as? String }
             }
-            if let primaries = color(kCMFormatDescriptionExtension_ColorPrimaries),
-               let transfer = color(kCMFormatDescriptionExtension_TransferFunction),
-               let matrix = color(kCMFormatDescriptionExtension_YCbCrMatrix) {
-                change.colorPrimaries = primaries
-                change.colorTransferFunction = transfer
-                change.colorYCbCrMatrix = matrix
+            let primaries = color(kCMFormatDescriptionExtension_ColorPrimaries)
+            let transfer = color(kCMFormatDescriptionExtension_TransferFunction)
+            let matrix = color(kCMFormatDescriptionExtension_YCbCrMatrix)
+            let hasColors = primaries != nil && transfer != nil && matrix != nil
+            let filter: @Sendable (CIImage) -> CIImage = { [picture] in
+                PhotoExporter.apply(picture, to: $0).cropped(to: CGRect(origin: .zero, size: output))
             }
-            pictureChange = AVVideoComposition(configuration: change)
+            if #available(macOS 26.0, *) {
+                let filtered = try await AVVideoComposition(applyingFiltersTo: composition) { request in
+                    AVCIImageFilteringResult(resultImage: filter(request.sourceImage))
+                }
+                var change = AVVideoComposition.Configuration(
+                    customVideoCompositorClass: filtered.customVideoCompositorClass, frameDuration: filtered.frameDuration,
+                    instructions: filtered.instructions, renderSize: output, sourceTrackIDForFrameTiming: filtered.sourceTrackIDForFrameTiming
+                )
+                if hasColors {
+                    change.colorPrimaries = primaries
+                    change.colorTransferFunction = transfer
+                    change.colorYCbCrMatrix = matrix
+                }
+                pictureChange = AVVideoComposition(configuration: change)
+            } else {
+                // A copy of its own, which nothing changes anymore
+                guard let copy = composition.copy() as? AVComposition else { throw ExportError.notWritten }
+                nonisolated(unsafe) let fixed = copy
+                let change = try await AVMutableVideoComposition.videoComposition(with: fixed) { request in
+                    request.finish(with: filter(request.sourceImage), context: nil)
+                }
+                change.renderSize = output
+                if hasColors {
+                    change.colorPrimaries = primaries
+                    change.colorTransferFunction = transfer
+                    change.colorYCbCrMatrix = matrix
+                }
+                pictureChange = change
+            }
             size = output
         }
 

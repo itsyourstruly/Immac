@@ -45,7 +45,7 @@ struct SidebarView: View {
         }
         .listStyle(.sidebar)
         // A bar rather than an inset, so pages fade out behind it instead of showing through the text
-        .safeAreaBar(edge: .bottom, spacing: 0) {
+        .bottomBar {
             VStack(spacing: 0) {
                 if !missingFolders.isEmpty {
                     MissingFoldersView(folders: missingFolders) { ids in
@@ -66,8 +66,8 @@ struct SidebarView: View {
             .padding(.horizontal, 6)
             .padding(.bottom, 6)
         }
-        // The panel on the right opens as wide as this, and its controls need the room
-        .navigationSplitViewColumnWidth(min: 230, ideal: 240, max: Self.maxWidth)
+        // The panel on the right opens as wide as this, but never narrower than its controls need (SidePanelSlide.widths)
+        .navigationSplitViewColumnWidth(min: 180, ideal: 240, max: Self.maxWidth)
     }
 
     private func rows(for pages: [SidebarSection]) -> some View {

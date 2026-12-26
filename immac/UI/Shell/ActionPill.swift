@@ -87,7 +87,7 @@ private struct ActionPill: View {
         .font(.caption.weight(.medium))
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .glassEffect(.regular, in: Capsule())
+        .barBackground(in: Capsule())
         .pointerStyle(actions.isEmpty ? nil : .link)
         .onHover { hovering in
             isHovered = hovering
