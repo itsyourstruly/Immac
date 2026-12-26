@@ -93,7 +93,7 @@ final class PhotoEditSession {
     private var undoSteps: [PhotoEdit] = []
     private var redoSteps: [PhotoEdit] = []
 
-    var isComparing = false
+    var isComparing = false { didSet { refreshVideo() } }
     var isConfirmingDiscard = false
     /// Close the whole viewer, not just the editor, once unsaved changes are dropped.
     @ObservationIgnored var closesViewerAfterDiscard = false
@@ -170,6 +170,7 @@ final class PhotoEditSession {
             video = player
             image = NSImage(cgImage: still, size: CGSize(width: still.width, height: still.height))
             showCropIfReady()
+            await prepareColors(still)
             await player.loadFilmstrip()
         } catch {
             guard !Task.isCancelled else { return }
@@ -420,7 +421,8 @@ final class PhotoEditSession {
     /// Redraws the colors and background when they changed. Steps that come in while one is being drawn are skipped.
     @discardableResult
     private func refreshColors() -> Task<Void, Never>? {
-        guard !isColoring, colorPreview != nil else { return coloring }
+        // A video is colored by its player
+        guard video == nil, !isColoring, colorPreview != nil else { return coloring }
         isColoring = true
         let task = Task {
             var shown: (look: Look, isDraft: Bool)?
@@ -491,11 +493,16 @@ final class PhotoEditSession {
         refreshMarks()
     }
 
+    private func refreshVideo() {
+        video?.apply(edit.clip)
+        video?.apply(isComparing ? PhotoColor() : edit.color.beforeCrop)
+    }
+
     func update(_ change: (inout PhotoEdit) -> Void) {
         let old = look
         change(&edit)
         if look != old { refreshColors() }
-        video?.apply(edit.clip)
+        refreshVideo()
     }
 
     private func perform(_ change: (inout PhotoEdit) -> Void) {
@@ -503,7 +510,7 @@ final class PhotoEditSession {
         beginChange()
         change(&edit)
         endChange()
-        video?.apply(edit.clip)
+        refreshVideo()
     }
 
     func turn(clockwise: Bool) {
@@ -565,6 +572,6 @@ final class PhotoEditSession {
         canContinueMarkupStep = false
         refreshColors()
         refreshMarks()
-        video?.apply(edit.clip)
+        refreshVideo()
     }
 }

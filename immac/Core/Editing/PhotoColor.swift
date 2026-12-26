@@ -1,6 +1,7 @@
 import CoreImage
 import Foundation
 import simd
+import Synchronization
 
 /// The light and color part of an edit: sliders from -100 to 100, or 0 to 100, plus a filter.
 struct PhotoColor: Equatable, Sendable {
@@ -83,7 +84,7 @@ struct PhotoColor: Equatable, Sendable {
         // Core Image cuts the table off at white, so an HDR photo is dimmed to fit and brightened again after.
         // The table is finer then, because it covers more.
         let peak = max(1, photo.contentHeadroom), cubeSize = peak > 1 ? 65 : 33
-        if let cube = Self.cube(for: passes, size: cubeSize, peak: peak) {
+        if let cube = cube(size: cubeSize, peak: peak) {
             image = Self.scaled(image, by: 1 / peak).applyingFilter("CIColorCubeWithColorSpace", parameters: [
                 "inputCubeDimension": cubeSize,
                 "inputCubeData": cube,
@@ -150,6 +151,23 @@ struct PhotoColor: Equatable, Sendable {
         var passes = [Pass(values, strength: 1)]
         if let filter { passes.append(Pass(filter.values, strength: filterStrength / 100)) }
         return passes.filter { !$0.isNeutral }
+    }
+
+    private struct Table {
+        let color: PhotoColor
+        let size: Int
+        let peak: Float
+        let data: Data?
+    }
+
+    /// Every frame of a video needs the same one.
+    private static let lastTable = Mutex<Table?>(nil)
+
+    private func cube(size: Int, peak: Float) -> Data? {
+        if let last = Self.lastTable.withLock({ $0 }), last.color == self, last.size == size, last.peak == peak { return last.data }
+        let data = Self.cube(for: passes, size: size, peak: peak)
+        Self.lastTable.withLock { $0 = Table(color: self, size: size, peak: peak, data: data) }
+        return data
     }
 
     /// `peak` is the brightest light in the photo, where 1 is white. The table takes and gives light divided by it.

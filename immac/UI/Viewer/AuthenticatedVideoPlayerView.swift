@@ -296,7 +296,7 @@ struct AuthenticatedVideoPlayerView: View {
                         await preparePlayer(fallbackToOriginal: true)
                     } else {
                         isBuffering = false
-                        loadError = observedItem.error?.localizedDescription ?? "Failed to play video."
+                        loadError = observedItem.error?.localizedDescription ?? "Couldn't play this video."
                     }
                 default:
                     break

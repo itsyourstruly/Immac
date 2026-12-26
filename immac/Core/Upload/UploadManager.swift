@@ -24,11 +24,11 @@ enum UploadItemStatus: Sendable, Equatable {
     var label: String {
         switch self {
         case .queued: return "Queued"
-        case .hashing: return "Hashing…"
+        case .hashing: return "Preparing…"
         case .checkingDuplicate: return "Checking…"
         case .uploading: return "Uploading…"
         case .completed: return "Uploaded"
-        case .duplicate: return "Duplicate (Skipped)"
+        case .duplicate: return "Already in Immich"
         case .cancelled: return "Cancelled"
         case .failed(let msg): return msg
         }

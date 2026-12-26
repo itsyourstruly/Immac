@@ -4,16 +4,26 @@ import AVFoundation
 
 extension AppState {
     /// Whether the open item can be edited: your own photos and videos, outside Trash and the Locked Folder.
-    func canEditPhoto(_ asset: AssetRecord) -> Bool {
+    func canEditPhoto(_ asset: AssetRecord) -> Bool { editingObstacle(for: asset) == nil }
+
+    /// Why a photo or video can't be edited, or `nil` when it can.
+    func editingObstacle(for asset: AssetRecord) -> String? {
         let myId = currentUser?.id ?? credentials?.userId
-        return !asset.isTrashed && asset.visibility != AssetDestination.locked.rawValue
-            && (asset.ownerId == nil || myId == nil || asset.ownerId == myId)
-            && !["gif", "svg"].contains((asset.originalFileName as NSString?)?.pathExtension.lowercased() ?? "")
-            && capabilities.canUpdate && capabilities.canUpload && capabilities.canDownload
+        let fileType = (asset.originalFileName as NSString?)?.pathExtension.lowercased() ?? ""
+        if asset.isTrashed { return "Can't edit items in the Trash" }
+        if asset.visibility == AssetDestination.locked.rawValue { return "Can't edit items in the Locked Folder" }
+        if let ownerId = asset.ownerId, let myId, ownerId != myId { return "Can't edit someone else's items" }
+        if ["gif", "svg"].contains(fileType) { return "Can't edit \(fileType.uppercased()) files" }
+        if !(capabilities.canUpdate && capabilities.canUpload && capabilities.canDownload) { return "Your API key doesn't allow editing" }
+        return nil
     }
 
     func togglePhotoEditor() {
-        if photoEditor != nil { return cancelPhotoEdit() }
+        if photoEditor != nil {
+            guard showInspector else { return cancelPhotoEdit() }
+            // Back from the info panel to the editing tools
+            return withAnimation(.spring(duration: 0.25, bounce: 0.0)) { showInspector = false }
+        }
         guard heroPhase == .open, let asset = currentViewerAsset, canEditPhoto(asset) else { return }
         let session = PhotoEditSession(asset: asset)
         withAnimation(.spring(duration: 0.32, bounce: 0.0), completionCriteria: .logicallyComplete) {
@@ -29,6 +39,7 @@ extension AppState {
     func cancelPhotoEdit(closingViewer: Bool = false) {
         guard let session = photoEditor, !session.isSaving else { return }
         session.closesViewerAfterDiscard = closingViewer
+        showInspector = false
         if session.hasChanges {
             session.isConfirmingDiscard = true
         } else {
@@ -63,12 +74,9 @@ extension AppState {
     private func saveInImmich(_ session: PhotoEditSession) async throws -> Bool {
         let asset = session.asset
         guard asset.livePhotoVideoId == nil, let edits = session.edit.immichEdits(for: session.sourceSize) else { return false }
+        let previous = try? await apiClient.fetchAssetEdits(id: asset.id)
         do {
-            if edits.isEmpty {
-                try await apiClient.removeAssetEdits(id: asset.id)
-            } else {
-                try await apiClient.setAssetEdits(id: asset.id, edits: edits)
-            }
+            try await send(edits, for: asset.id)
         } catch ImmichAPIError.httpError(statusCode: 400, _) {
             return false // Immich refuses some photos, such as panoramas
         } catch ImmichAPIError.notFound {
@@ -77,26 +85,50 @@ extension AppState {
 
         // Immich makes the new preview in the background.
         session.savingMessage = "Updating the preview…"
-        var updated: AssetRecord?
+        let updated = await newPreview(than: asset)
+        finishPhotoEdit(session, showing: updated)
+        let undo = previous.map { previous in
+            UndoStep(title: "Photo Edit") { [self] in try await revertEdit(of: asset.id, to: previous) }
+        }
+        lastUndo = nil
+        showToast(updated != nil ? "Saved" : "Saved. Immich is still updating the preview.", icon: "slider.horizontal.3", undo: undo)
+        await performDeltaSync()
+        return true
+    }
+
+    private func send(_ edits: [AssetEditDTO], for id: String) async throws {
+        if edits.isEmpty {
+            try await apiClient.removeAssetEdits(id: id)
+        } else {
+            try await apiClient.setAssetEdits(id: id, edits: edits)
+        }
+    }
+
+    /// Waits for Immich to have made a new preview, and loads it.
+    private func newPreview(than asset: AssetRecord) async -> AssetRecord? {
         for _ in 0..<40 {
             try? await Task.sleep(for: .milliseconds(500))
             guard let dto = try? await apiClient.fetchAsset(id: asset.id) else { continue }
             let record = AssetRecord(from: dto)
             if record.thumbhash != asset.thumbhash || record.width != asset.width || record.height != asset.height {
-                updated = record
-                break
+                _ = try? await imageCache.loadImage(assetId: record.id, variant: .preview, thumbhash: record.thumbhash, maxPixelSize: 1800)
+                return record
             }
         }
-        if let updated {
-            _ = try? await imageCache.loadImage(assetId: updated.id, variant: .preview, thumbhash: updated.thumbhash, maxPixelSize: 1800)
-            finishPhotoEdit(session, showing: updated)
-            showToast("Saved")
-        } else {
-            finishPhotoEdit(session, showing: nil)
-            showToast("Saved. Immich is still updating the preview.", duration: 5)
+        return nil
+    }
+
+    private func revertEdit(of id: String, to edits: [AssetEditDTO]) async throws -> String {
+        guard photoEditor?.asset.id != id else { throw UndoProblem(errorDescription: "Close the editor first.") }
+        let edited = AssetRecord(from: try await apiClient.fetchAsset(id: id))
+        try await send(edits, for: id)
+        let reverted = await newPreview(than: edited)
+        if let reverted {
+            updateAssetRecordLocally(reverted)
+            if currentViewerAsset?.id == id { viewerContentRevision += 1 }
         }
         await performDeltaSync()
-        return true
+        return reverted != nil ? "Undid the edit" : "Undid the edit. Immich is still updating the preview."
     }
 
     private func saveAsNewFile(_ session: PhotoEditSession, asCopy: Bool) async throws {
@@ -156,10 +188,10 @@ extension AppState {
             let capture = VideoExporter.Capture(date: start.date.addingTimeInterval(time), secondsFromGMT: start.secondsFromGMT)
             let data = try await VideoExporter.frame(of: original, at: time, edit: session.edit, capture: capture)
             let name = ((asset.originalFileName ?? asset.id) as NSString).deletingPathExtension
-            _ = try await uploadManager.uploadEditedPhoto(
+            let newId = try await uploadManager.uploadEditedPhoto(
                 data, fileName: "\(name)_frame.jpg", createdAt: capture.date, visibility: asset.visibility
             )
-            showToast("Frame saved to your library")
+            showToast("Frame saved to your library", icon: "photo", actions: [showPhotoAction([newId])])
             await performDeltaSync()
         } catch {
             showToast("Couldn't save the frame: \(error.localizedDescription)", duration: 6)
@@ -168,6 +200,8 @@ extension AppState {
 
     /// When a photo or video was taken, with its time zone. Immich keeps the local time as if it were UTC.
     private func captureTime(of asset: AssetRecord) -> VideoExporter.Capture {
+        // It may have been changed in the info panel since the editor was opened
+        let asset = viewerAssets.first { $0.id == asset.id } ?? asset
         let local = MediaFormatting.parseISODate(asset.localDateTime)
         let date = MediaFormatting.parseISODate(asset.fileCreatedAt) ?? local ?? Date()
         let offset = Int(((local ?? date).timeIntervalSince(date) / 900).rounded()) * 900
@@ -219,10 +253,14 @@ extension AppState {
         } else {
             finishPhotoEdit(session, showing: nil)
         }
+        lastUndo = nil
         if let problem {
             showToast("The edit was saved, but \(problem).", duration: 6)
         } else {
-            showToast(asCopy ? "Saved as a copy" : "Saved. The original is stacked under it.")
+            showToast(
+                asCopy ? "Saved as a copy" : "Saved. The original is stacked under it.", icon: "slider.horizontal.3",
+                actions: asCopy ? [showPhotoAction([newId])] : []
+            )
         }
         await performDeltaSync()
     }

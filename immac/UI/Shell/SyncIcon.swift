@@ -6,6 +6,8 @@ import SwiftUI
 /// `SyncActivity` decides when it starts and finishes, so uploads and the syncs that follow them are one spin.
 struct SyncIcon: View {
     let activity: SyncActivity.State
+    /// The last sync failed. Shown once the arrows have come to rest.
+    var hasProblem = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var phase: Phase = .idle
@@ -92,7 +94,10 @@ struct SyncIcon: View {
 
     var body: some View {
         TimelineView(.animation(paused: phase == .idle || reduceMotion)) { context in
-            if reduceMotion {
+            if hasProblem, phase == .idle, !activity.isSpinning {
+                Image(systemName: "exclamationmark.arrow.triangle.2.circlepath")
+                    .toolbarIconColor(.orange)
+            } else if reduceMotion {
                 arrows
             } else {
                 glowingArrows(at: context.date)

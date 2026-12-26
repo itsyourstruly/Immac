@@ -16,11 +16,10 @@ struct TagPickerSheet: View {
                 return try await AppState.memberships(of: assetIds) { try await api.fetchAsset(id: $0).tags?.map(\.id) ?? [] }
             },
             change: { tag, adds, _ in
-                if adds {
-                    try await appState.apiClient.tagAssets(tagId: tag.id, assetIds: assetIds)
-                } else {
-                    try await appState.apiClient.untagAssets(tagId: tag.id, assetIds: assetIds)
-                }
+                let results = adds
+                    ? try await appState.apiClient.tagAssets(tagId: tag.id, assetIds: assetIds)
+                    : try await appState.apiClient.untagAssets(tagId: tag.id, assetIds: assetIds)
+                appState.noteMembership(.tag, id: tag.id, name: tag.name, adds: adds, changed: Set(results.filter(\.success).map(\.id)))
                 return ChecklistResult(members: adds ? Set(assetIds) : [])
             },
             create: { name in
@@ -35,10 +34,7 @@ struct TagPickerSheet: View {
             }
         ) { isPresented, row, perform in
             TagDeletePrompt(isPresented: isPresented, tag: row) { tag in
-                perform {
-                    try await appState.apiClient.deleteTag(id: tag.id)
-                    appState.tags.removeAll { $0.id == tag.id || $0.value.hasPrefix(tag.name + "/") }
-                }
+                perform { appState.deleteTag(id: tag.id, name: tag.name) }
             }
         }
     }

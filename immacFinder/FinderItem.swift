@@ -38,7 +38,8 @@ final class FinderItem: NSObject, NSFileProviderItem {
 
     private var takesFiles: Bool {
         guard let entry, entry.isFolder else { return false }
-        return entry.id == FinderStore.Folder.library ? abilities.canUpload : abilities.canUpload && entry.content == "add"
+        let isInLibrary = entry.id == FinderStore.Folder.library || FinderStore.Folder.isDated(entry.id)
+        return abilities.canUpload && (isInLibrary || entry.content == "add")
     }
 
     /// Photos are read-only, so that apps offer to save a copy. Changes made to the file itself wouldn't reach Immich.

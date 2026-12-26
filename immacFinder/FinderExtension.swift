@@ -107,7 +107,7 @@ final class FinderExtension: NSObject, NSFileProviderReplicatedExtension {
                 }
                 if isFolder { throw FinderRefusal.noFolders }
                 guard let url, StreamingUploadBuilder.isSupportedMedia(name) else { throw FinderRefusal.notMedia }
-                guard folder == FinderStore.Folder.library || FinderStore.Folder.album(in: folder) != nil || abilities.listsPhotos(in: folder) else {
+                guard folder == FinderStore.Folder.library || FinderStore.Folder.album(in: folder) != nil || FinderStore.Folder.isDated(folder) else {
                     throw FinderRefusal.wrongFolder
                 }
                 let entry = try await catalog.upload(url, name: name, created: created, modified: modified, to: folder) {

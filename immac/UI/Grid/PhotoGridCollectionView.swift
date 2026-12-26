@@ -117,7 +117,7 @@ final class PhotoGridHeaderView: NSView, NSCollectionViewElement {
     }
 
     func configure(title: String, count: Int) {
-        inlineTitleLabel.stringValue = title
+        inlineTitleLabel.stringValue = title.isEmpty ? "" : "\(title) (\(count.formatted()))"
     }
 }
 

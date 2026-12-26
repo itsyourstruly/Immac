@@ -15,7 +15,11 @@ struct MainWindowView: View {
     @State private var monthMarkers: [LayoutMonthMarker] = []
     @State private var viewerShareAnchor: NSView?
     @State private var showViewOptionsPopover: Bool = false
+    @State private var uploadProgress = UploadProgress()
+    @State private var nameRoom = PageNameRoom()
     @State private var showViewerDownloadPopover: Bool = false
+    /// Photos found in the Trash, waiting for the person to confirm deleting them for good.
+    @State private var pendingDeletion: [String] = []
 
     /// Whether the left sidebar shows when nothing is open on the right. Only the person changes this.
     @AppStorage(Self.sidebarKey) private var wantsSidebar = true
@@ -35,6 +39,8 @@ struct MainWindowView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let sidebarKey = "showsLeftSidebar"
+    /// All buttons of an open photo or album fit, also next to the widest sidebar.
+    private static let minWindowWidth: CGFloat = 680
 
     var body: some View {
         ZStack {
@@ -45,7 +51,7 @@ struct MainWindowView: View {
             } detail: {
                 ZStack(alignment: .top) {
                     VStack(spacing: 0) {
-                        if appState.isSearchActive {
+                        if appState.isSearchActive, appState.searchScope.kind != .people {
                             SearchFilterChipsBar(appState: appState)
                                 .opacity(appState.isViewerVisible ? 0 : 1)
                                 .allowsHitTesting(!appState.isViewerVisible)
@@ -67,8 +73,15 @@ struct MainWindowView: View {
                             .padding(.trailing, viewerInset)
                             .zIndex(50)
                     }
+
+                    // In the middle of the page, like the bar for selected photos, or of the open photo
+                    ActionPillLayer(appState: appState)
+                        .padding(.trailing, viewerInset)
+                        .zIndex(100)
                 }
                 .background(OverlayCoordinateProbe(bridge: appState.gridBridge))
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { nameRoom.fit(pageWidth: $0) }
+                .environment(nameRoom)
                 .navigationTitle("")
             }
             .padding(.leading, isSidebarAway ? -sidebarWidth : 0)
@@ -77,7 +90,7 @@ struct MainWindowView: View {
                 text: $appState.searchQuery,
                 isPresented: $appState.isSearchActive,
                 placement: .toolbar,
-                prompt: "Search photos, text, filenames…"
+                prompt: Text(verbatim: appState.searchScope.prompt)
             )
             .onSubmit(of: .search) {
                 Task { await appState.performSearch() }
@@ -90,6 +103,16 @@ struct MainWindowView: View {
             .toolbar {
                 // Top-left View Options dropdown (grid zoom + Images/Videos/Match Aspect toggles)
                 if !appState.isViewerVisible {
+                    if let back = appState.pageBack {
+                        ToolbarItem(placement: .navigation) {
+                            Button(action: back.go) {
+                                Image(systemName: "chevron.left")
+                            }
+                            .help("Back to \(back.title)")
+                        }
+                        .sharedBackgroundVisibility(.hidden)
+                    }
+
                     ToolbarItem(placement: .navigation) {
                         Button {
                             showViewOptionsPopover.toggle()
@@ -121,7 +144,7 @@ struct MainWindowView: View {
                             Task { await appState.toggleFavorite([asset]) }
                         } label: {
                             Image(systemName: asset.isFavorite ? "heart.fill" : "heart")
-                                .foregroundStyle(asset.isFavorite ? .red : .primary)
+                                .toolbarIconColor(asset.isFavorite ? .red : nil)
                         }
                         .help("Favorite (F)")
                         .disabled(!appState.capabilities.canUpdate || appState.photoEditor != nil)
@@ -163,18 +186,18 @@ struct MainWindowView: View {
                     }
                     .sharedBackgroundVisibility(.hidden)
 
-                    if appState.canEditPhoto(asset) {
-                        ToolbarItem(placement: .primaryAction) {
-                            Button {
-                                appState.togglePhotoEditor()
-                            } label: {
-                                Image(systemName: "slider.horizontal.3")
-                                    .foregroundStyle(appState.photoEditor != nil ? Color.accentColor : .primary)
-                            }
-                            .help("Edit")
+                    ToolbarItem(placement: .primaryAction) {
+                        let obstacle = appState.editingObstacle(for: asset)
+                        Button {
+                            appState.togglePhotoEditor()
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .toolbarIconColor(appState.photoEditor != nil && !appState.showInspector ? .accentColor : nil)
                         }
-                        .sharedBackgroundVisibility(.hidden)
+                        .help(obstacle ?? "Edit")
+                        .disabled(obstacle != nil && appState.photoEditor == nil)
                     }
+                    .sharedBackgroundVisibility(.hidden)
 
                     ToolbarItem(placement: .primaryAction) {
                         Button {
@@ -182,11 +205,10 @@ struct MainWindowView: View {
                                 appState.showInspector.toggle()
                             }
                         } label: {
-                            Image(systemName: appState.showInspector ? "info.circle.fill" : "info.circle")
-                                .foregroundStyle(appState.showInspector ? Color.accentColor : .primary)
+                            Image(systemName: "info")
+                                .toolbarIconColor(appState.showInspector ? .accentColor : nil)
                         }
-                        .help("Info Inspector (I)")
-                        .disabled(appState.photoEditor != nil)
+                        .help("Info (I)")
                     }
                     .sharedBackgroundVisibility(.hidden)
 
@@ -201,20 +223,29 @@ struct MainWindowView: View {
                     }
                     .sharedBackgroundVisibility(.hidden)
                 } else {
-                    ToolbarItem(placement: .primaryAction) {
+                    // Without something in the middle, macOS puts a page's buttons at the left. Albums and people have their name there.
+                    if appState.pageBack == nil || appState.isShowingResults {
+                        ToolbarItem(placement: .principal) {
+                            Color.clear.frame(width: 1, height: 1).accessibilityHidden(true)
+                        }
+                        .sharedBackgroundVisibility(.hidden)
+                    }
+
+                    ToolbarItem(placement: .navigation) {
                         Button {
                             Task { await appState.syncNow() }
                         } label: {
-                            SyncIcon(activity: appState.syncState)
+                            SyncIcon(activity: appState.syncState, hasProblem: appState.syncProblem != nil)
                         }
-                        .help("Sync Library (⌘R)")
+                        .help(appState.syncProblem.map { "Couldn't sync: \($0)\nClick to sync again (⌘R)" } ?? "Sync Library (⌘R)")
                     }
                     .sharedBackgroundVisibility(.hidden)
 
-                    ToolbarItem(placement: .primaryAction) {
+                    ToolbarItem(placement: .navigation) {
                         UploadToolbarButton(
                             dropState: appState.dropState,
                             uploadManager: appState.uploadManager,
+                            progress: uploadProgress,
                             isPopoverPresented: $appState.showUploadPopover,
                             isDisabled: !appState.capabilities.canUpload,
                             onRestore: { itemId, assetId in
@@ -226,60 +257,7 @@ struct MainWindowView: View {
                         )
                     }
                     .sharedBackgroundVisibility(.hidden)
-
-                    ToolbarItem(placement: .primaryAction) {
-                        Button {
-                            appState.showAccountPopover.toggle()
-                        } label: {
-                            Image(systemName: "person.circle")
-                        }
-                        .help("Account & Status")
-                        .popover(isPresented: $appState.showAccountPopover, arrowEdge: .bottom) {
-                            AccountPopoverView(appState: appState)
-                        }
-                    }
-                    .sharedBackgroundVisibility(.hidden)
                 }
-            }
-
-            // Toast notification capsule (clickable when a downloaded file URL is attached -> reveals in Finder)
-            if let toast = appState.statusToast {
-                VStack {
-                    Spacer()
-                    if let fileURL = appState.statusToastFileURL {
-                        Button {
-                            NSWorkspace.shared.activateFileViewerSelecting([fileURL])
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(.green)
-                                Text(toast)
-                                Image(systemName: "folder")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .glassEffect(.regular, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .help("Click to reveal in Finder")
-                        .onHover { hovering in
-                            if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
-                        }
-                        .padding(.bottom, (appState.selectedAssetIds.isEmpty || appState.isViewerVisible) ? 20 : 80)
-                    } else {
-                        Text(toast)
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .glassEffect(.regular, in: Capsule())
-                            .padding(.bottom, (appState.selectedAssetIds.isEmpty || appState.isViewerVisible) ? 20 : 80)
-                            .allowsHitTesting(false)
-                    }
-                }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-                .zIndex(100)
             }
         }
         .onDrop(
@@ -296,6 +274,7 @@ struct MainWindowView: View {
             if !isOpen { monthMarkers = [] }
         }
         .onChange(of: appState.isSidePanelOpen, initial: true) { movePanel() }
+        .onChange(of: appState.isViewerVisible, initial: true) { hideSearchBehindPhoto() }
         .onDisappear { slide.remove() }
         .task {
             // While the window opens, macOS can bring back how the sidebar was at the last quit. That may have been with
@@ -304,8 +283,7 @@ struct MainWindowView: View {
             hasSettled = true
         }
         .onChange(of: appState.focusSearchTrigger) { _, _ in
-            // The panel lies on the search field
-            guard !appState.isSidePanelOpen else { return }
+            guard !appState.isViewerVisible else { return }
             appState.isSearchActive = true
         }
         .onChange(of: appState.selectedSection) { _, newSection in
@@ -317,6 +295,7 @@ struct MainWindowView: View {
                 Task { await appState.refreshTrashFromServer() }
             }
         }
+        .onChange(of: appState.isShowingResults) { appState.selectedAssetIds.removeAll() }
         .confirmationDialog(
             "Move \(appState.pendingLockIds.count) item\(appState.pendingLockIds.count == 1 ? "" : "s") to the Locked Folder?",
             isPresented: Binding(
@@ -331,7 +310,7 @@ struct MainWindowView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("Immich removes locked items from every album. Moving them back later doesn't restore those albums.")
+            Text("Immich removes locked items from every album. Undo puts them back into their albums, but moving them out later doesn't.")
         }
         .sheet(item: $appState.albumPicker) { picked in
             AlbumPickerSheet(appState: appState, assetIds: picked.assetIds)
@@ -339,7 +318,10 @@ struct MainWindowView: View {
         .sheet(item: $appState.tagPicker) { picked in
             TagPickerSheet(appState: appState, assetIds: picked.assetIds)
         }
-        .frame(minWidth: 920, minHeight: 600)
+        // While the left sidebar opens, macOS keeps the page itself as wide as this. With the window's whole minimum here, the
+        // page wouldn't fit next to the sidebar in a smaller window, and would jump into place only at the end.
+        .frame(minWidth: Self.minWindowWidth - SidebarView.maxWidth, minHeight: 420)
+        .background(MinWindowWidth(width: Self.minWindowWidth))
     }
 
     // MARK: - Sidebars
@@ -370,7 +352,7 @@ struct MainWindowView: View {
             guard let page = appState.gridBridge.overlayContainerView, let window = page.window else { return }
             let isOpen = appState.isSidePanelOpen
             guard isOpen != isPanelOpen else {
-                if !isOpen { SidePanelSlide.showSearch(in: window) }
+                if !isOpen, !appState.isViewerVisible { SidePanelSlide.showSearch(in: window) }
                 return
             }
             let sidebar = SidePanelSlide.leftSidebar(besides: page)
@@ -403,6 +385,18 @@ struct MainWindowView: View {
         }
     }
 
+    private func hideSearchBehindPhoto() {
+        if let window = appState.gridBridge.overlayContainerView?.window {
+            return slide.photoChanged(isOpen: appState.isViewerVisible, in: window)
+        }
+        Task {
+            // While the window opens, its views may not be there yet
+            for _ in 0..<80 where appState.gridBridge.overlayContainerView?.window == nil { try? await Task.sleep(for: .milliseconds(25)) }
+            guard let window = appState.gridBridge.overlayContainerView?.window else { return }
+            slide.photoChanged(isOpen: appState.isViewerVisible, in: window)
+        }
+    }
+
     private func bringSidebarBack() {
         Task {
             withoutAnimation { isSidebarAway = false }
@@ -419,8 +413,8 @@ struct MainWindowView: View {
 
     @ViewBuilder
     private var detailContent: some View {
-        if appState.isSearchActive && !appState.searchQueryOrFiltersEmpty {
-            gridWithOverlay(assets: appState.activeDisplayedGridAssets, isTrash: false, isSearch: true)
+        if appState.isShowingResults {
+            searchResults
         } else {
             switch appState.selectedSection {
             case .library, .favorites:
@@ -449,6 +443,36 @@ struct MainWindowView: View {
         }
     }
 
+    @ViewBuilder
+    private var searchResults: some View {
+        let scope = appState.searchScope
+        let grid = gridWithOverlay(
+            assets: appState.activeDisplayedGridAssets, isTrash: scope.kind == .trash, isSearch: true, extra: resultsExtra(scope)
+        )
+        if scope.kind == .album || scope.kind == .person {
+            // Back to the open album or person, which the results have covered
+            grid.pageBack(to: scope.name.isEmpty ? "Unnamed" : scope.name, in: appState) { [appState] in appState.clearSearch() }
+        } else {
+            grid
+        }
+    }
+
+    /// What the page itself offers for its selected photos.
+    private func resultsExtra(_ scope: SearchScope) -> SelectionBarExtra? {
+        switch scope.kind {
+        case .archive where appState.capabilities.canUpdate:
+            SelectionBarExtra(title: "Unarchive", systemImage: "tray.and.arrow.up") { ids in
+                Task { await appState.moveAssets(ids: ids, to: .library) }
+            }
+        case .album where scope.canEdit:
+            SelectionBarExtra(title: "Remove from Album", systemImage: "rectangle.stack.badge.minus") { ids in
+                guard let id = scope.id else { return }
+                Task { _ = await appState.removeFromAlbum(id: id, assetIds: ids) }
+            }
+        default: nil
+        }
+    }
+
     private func emptyTitle(isTrash: Bool, isSearch: Bool) -> String {
         if isSearch { return appState.isSearching ? "Searching…" : "No Results" }
         if isTrash { return "Trash is Empty" }
@@ -459,8 +483,8 @@ struct MainWindowView: View {
         return appState.selectedSection == .favorites ? "No Favorites" : "Library is Empty"
     }
 
-    private func gridWithOverlay(assets: [AssetRecord], isTrash: Bool, isSearch: Bool = false) -> some View {
-        ZStack(alignment: .bottom) {
+    private func gridWithOverlay(assets: [AssetRecord], isTrash: Bool, isSearch: Bool = false, extra: SelectionBarExtra? = nil) -> some View {
+        ZStack {
             if assets.isEmpty {
                 EmptyPageView(emptyTitle(isTrash: isTrash, isSearch: isSearch))
             } else {
@@ -484,10 +508,10 @@ struct MainWindowView: View {
                         appState.toggleStackExpanded(stackId)
                     },
                     onToggleFavorite: { assets in
-                        Task { await appState.toggleFavorite(assets) }
+                        if !isTrash { Task { await appState.toggleFavorite(assets) } }
                     },
                     onDeleteOrTrash: { ids in
-                        Task { await appState.moveToTrash(ids: ids, force: isTrash) }
+                        if isTrash { pendingDeletion = ids } else { Task { await appState.moveToTrash(ids: ids) } }
                     },
                     onRestore: { ids in
                         Task { await appState.restoreFromTrash(ids: ids) }
@@ -501,8 +525,8 @@ struct MainWindowView: View {
                     onDownloadOriginal: { asset in
                         Task { await appState.downloadOriginalWithSavePanel(asset: asset) }
                     },
-                    onAddToAlbum: { appState.pickAlbums(for: $0) },
-                    onTagAssets: { appState.pickTags(for: $0) },
+                    onAddToAlbum: { if !isTrash { appState.pickAlbums(for: $0) } },
+                    onTagAssets: { if !isTrash { appState.pickTags(for: $0) } },
                     onScrollChanged: { y, total, vp, scrolling in
                         scrollY = y
                         totalContentHeight = total
@@ -519,7 +543,7 @@ struct MainWindowView: View {
                     dragExportProvider: { asset in
                         SharingHelper.makeFilePromiseProvider(for: asset, appState: appState)
                     },
-                    onMoveTo: appState.moveHandler
+                    onMoveTo: isTrash ? nil : appState.moveHandler
                 )
 
                 DateScrollbarOverlay(
@@ -533,50 +557,9 @@ struct MainWindowView: View {
                     }
                 )
             }
-
-            if !appState.selectedAssetIds.isEmpty && !appState.isViewerVisible {
-                MultiSelectActionBar(
-                    selectedCount: appState.selectedAssetIds.count,
-                    isTrashMode: isTrash,
-                    canDelete: appState.capabilities.canDelete,
-                    canUpdate: appState.capabilities.canUpdate,
-                    canDownload: appState.capabilities.canDownload,
-                    canAddToAlbum: appState.capabilities.canAddToAlbums,
-                    canTag: appState.capabilities.canTag,
-                    onFavorite: {
-                        let selected = assets.filter { appState.selectedAssetIds.contains($0.id) }
-                        Task { await appState.toggleFavorite(selected) }
-                    },
-                    onAddToAlbum: { appState.pickAlbums(for: appState.selectedAssetIds) },
-                    onTag: { appState.pickTags(for: appState.selectedAssetIds) },
-                    onDownloadArchive: {
-                        Task { await appState.downloadArchiveWithSavePanel(assetIds: Array(appState.selectedAssetIds)) }
-                    },
-                    onDownloadOriginal: {
-                        let selected = assets.filter { appState.selectedAssetIds.contains($0.id) }
-                        Task { await appState.downloadOriginalsWithFolderPanel(assets: selected) }
-                    },
-                    onShare: { anchor in
-                        let selected = assets.filter { appState.selectedAssetIds.contains($0.id) }
-                        SharingHelper.shareAssets(selected, anchorView: anchor, apiClient: appState.apiClient, appState: appState)
-                    },
-                    onTrashOrRestore: {
-                        let ids = Array(appState.selectedAssetIds)
-                        if isTrash {
-                            Task { await appState.restoreFromTrash(ids: ids) }
-                        } else {
-                            Task { await appState.moveToTrash(ids: ids) }
-                        }
-                    },
-                    onClearSelection: {
-                        appState.selectedAssetIds.removeAll()
-                    }
-                )
-                .padding(.bottom, 18)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
         }
-        .animation(.spring(duration: 0.22, bounce: 0.0), value: appState.selectedAssetIds.isEmpty)
+        .selectionBar(appState, assets: assets, isTrash: isTrash, extra: extra)
+        .confirmsDeletion(of: $pendingDeletion, in: appState)
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
@@ -607,10 +590,18 @@ struct MainWindowView: View {
     }
 }
 
+/// How far all uploads are together, for the toolbar and the upload list.
+@Observable
+@MainActor
+private final class UploadProgress {
+    var run = TransferRun()
+}
+
 /// Isolated toolbar button observing ONLY `WindowDropState` so drag-hover never re-renders the main window or grid.
 private struct UploadToolbarButton: View {
     let dropState: WindowDropState
     let uploadManager: UploadManager
+    let progress: UploadProgress
     @Binding var isPopoverPresented: Bool
     let isDisabled: Bool
     let onRestore: (UUID, String) -> Void
@@ -627,12 +618,28 @@ private struct UploadToolbarButton: View {
                     dropState.isTargeted ? Color.blue : Color.primary
                 )
                 .animation(.easeInOut(duration: 0.16), value: dropState.isTargeted)
+                .opacity(progress.run.fraction == nil ? 1 : 0.35)
+                .overlay {
+                    if let fraction = progress.run.fraction {
+                        ZStack {
+                            Image(systemName: "arrow.up").font(.system(size: 8, weight: .bold))
+                            Circle()
+                                .trim(from: 0, to: max(0.02, fraction))
+                                .stroke(Color.blue, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                                .padding(1)
+                                .animation(.easeOut(duration: 0.2), value: fraction)
+                        }
+                    }
+                }
         }
+        .onChange(of: uploadManager.parts, initial: true) { _, parts in progress.run.update(parts) }
         .help("Upload Media (⌘U)")
         .disabled(isDisabled)
         .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
             UploadPopoverView(
                 uploadManager: uploadManager,
+                run: progress.run,
                 onSelectMedia: {
                     isPopoverPresented = false
                     uploadManager.openUploadPanel()
@@ -817,9 +824,8 @@ private struct SidePanel: View {
     static func save(width: CGFloat) { UserDefaults.standard.set(Double(width), forKey: widthKey) }
 
     private var current: Content? {
-        if let session = appState.photoEditor { return .edit(session) }
-        guard appState.showInspector, let asset = appState.currentViewerAsset else { return nil }
-        return .info(asset)
+        if appState.showInspector, let asset = appState.currentViewerAsset { return .info(asset) }
+        return appState.photoEditor.map { .edit($0) }
     }
 
     var body: some View {
@@ -839,6 +845,17 @@ private struct SidePanel: View {
         .onChange(of: current?.id, initial: true) {
             if let current { last = current }
         }
+        // Here rather than on the tools, which may be just coming back from behind the info panel
+        .confirmationDialog(
+            appState.photoEditor?.discardQuestion ?? "",
+            isPresented: Binding(
+                get: { appState.photoEditor?.isConfirmingDiscard ?? false },
+                set: { appState.photoEditor?.isConfirmingDiscard = $0 }
+            )
+        ) {
+            Button("Discard Changes", role: .destructive) { appState.discardPhotoEdit() }
+            Button("Keep Editing", role: .cancel) {}
+        }
     }
 }
 
@@ -847,6 +864,33 @@ private struct SidePanel: View {
 private final class FlippedCoordinateAnchorView: NSView {
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Keeps the window from getting narrower, without SwiftUI knowing.
+private struct MinWindowWidth: NSViewRepresentable {
+    let width: CGFloat
+
+    func makeNSView(context: Context) -> NSView { Limiter(width: width) }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class Limiter: NSView {
+        private let width: CGFloat
+        private var limit: NSLayoutConstraint?
+
+        init(width: CGFloat) {
+            self.width = width
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            limit?.isActive = false
+            limit = window?.contentView?.widthAnchor.constraint(greaterThanOrEqualToConstant: width)
+            limit?.isActive = true
+        }
+    }
 }
 
 private struct OverlayCoordinateProbe: NSViewRepresentable {

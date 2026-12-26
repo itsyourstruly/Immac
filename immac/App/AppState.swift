@@ -153,8 +153,8 @@ enum ConnectionMode: Equatable, Sendable {
     var label: String {
         switch self {
         case .disconnected: return "Offline"
-        case .polling: return "Polling"
-        case .websocketConnected: return "Live (WebSocket)"
+        case .polling: return "Connected, checking for changes"
+        case .websocketConnected: return "Connected"
         }
     }
 
@@ -215,11 +215,16 @@ final class AppState {
     /// False while the app runs in the background without its window. Nothing for the window is kept or fetched then.
     var isWindowOpen = true
     @ObservationIgnored var windowMemory = WindowMemory()
-    @ObservationIgnored var pageMemory = PageMemory()
-    /// The window is opening, and its page should look like it did before.
-    @ObservationIgnored var isRestoringPage = false
+    @ObservationIgnored var pageMemory = PageMemory() {
+        didSet {
+            let scope = currentPageScope
+            // Text that was typed for another place isn't searched for here
+            if !scope.isSamePlace(as: searchScope), !searchQueryOrFiltersEmpty { clearSearch() }
+            searchScope = scope
+        }
+    }
     /// May have changed since they were loaded.
-    @ObservationIgnored private var staleLists: ServerLists = .exceptStacks
+    @ObservationIgnored var staleLists: ServerLists = .exceptStacks
     @ObservationIgnored private var listLoads: [ServerLists: Task<(any Error)?, Never>] = [:]
     @ObservationIgnored private var listLoadedAt: [ServerLists: Date] = [:]
     /// False while the server doesn't let the app use the sync stream.
@@ -232,7 +237,14 @@ final class AppState {
     @ObservationIgnored private var windowOpenedAt = Date()
 
     // Navigation & Grid Data
-    var selectedSection: SidebarSection = .library
+    var selectedSection: SidebarSection = .library {
+        didSet {
+            guard selectedSection != oldValue else { return }
+            // A search belongs to the page it was started on
+            clearSearch()
+            pageMemory = PageMemory()
+        }
+    }
     var expandedSidebarGroups: Set<SidebarGroup> = Set(SidebarGroup.allCases)
     var timelineAssets: [AssetRecord] = [] { didSet { libraryPage = nil } }
     var favoriteAssets: [AssetRecord] = []
@@ -254,16 +266,46 @@ final class AppState {
     }
 
     // Extended Feature Data
-    var albums: [AlbumDTO] = []
+    /// Without ones that are being deleted.
+    var albums: [AlbumDTO] {
+        get { hiddenIds.isEmpty ? knownAlbums : knownAlbums.filter { !hiddenIds.contains($0.id) } }
+        set { knownAlbums = newValue + knownAlbums.filter { hiddenIds.contains($0.id) } }
+    }
+    private var knownAlbums: [AlbumDTO] = []
     var people: [PersonDTO] = []
-    var tags: [TagDTO] = []
+    /// Without ones that are being deleted.
+    var tags: [TagDTO] {
+        get { hiddenIds.isEmpty ? knownTags : knownTags.filter { !hiddenIds.contains($0.id) } }
+        set { knownTags = newValue + knownTags.filter { hiddenIds.contains($0.id) } }
+    }
+    private var knownTags: [TagDTO] = []
+    /// Albums, tags and shared links that are deleted, or will be once the pill is gone.
+    var hiddenIds: Set<String> = []
+    /// Shown by the Albums page as soon as it can.
+    var albumToOpen: AlbumDTO?
     var cities: [String] = []
 
     // Selection & Alerts
     var selectedAssetIds: Set<String> = []
-    var statusToast: String?
-    var statusToastFileURL: URL?
-    var lastError: String?
+    /// The message at the bottom of the window, and what it needs. See `AppState+Pill`.
+    var pill: Pill?
+    @ObservationIgnored var pillTask: Task<Void, Never>?
+    @ObservationIgnored var pillEnd = Date.distantPast
+    @ObservationIgnored var isPillHovered = false
+    @ObservationIgnored var waitingPills: [Pill] = []
+    @ObservationIgnored var waitingDeletion: WaitingDeletion?
+    /// Changes with the account, so that nothing from before is told or undone afterwards.
+    @ObservationIgnored var accountRound = 0
+    /// Undoes the last change, also after the pill is gone.
+    var lastUndo: UndoStep?
+    @ObservationIgnored var membershipChanges: [String: MembershipChange] = [:]
+    var isAskingForPin = false
+    @ObservationIgnored var pinAnswer: CheckedContinuation<String?, Never>?
+    /// Goes up when a group of duplicates is back.
+    var duplicatesRevision = 0
+    @ObservationIgnored private var uploadsBefore: Set<String> = []
+    /// Why the last sync failed, until one succeeds. Shown by the sync icon.
+    private(set) var syncProblem: String?
     var isSyncing: Bool = false
     /// Uploads, syncs and server events as one activity, for the sync icon and the menu bar menu.
     private(set) var syncState = SyncActivity.State.idle
@@ -273,10 +315,13 @@ final class AppState {
     @ObservationIgnored private var hasWaitingEvents = false
     @ObservationIgnored private var syncPace = SyncPace()
     /// The items the "Add to Album" sheet is open for.
-    var albumPicker: PickedItems?
-    var tagPicker: PickedItems?
+    var albumPicker: PickedItems? { didSet { if albumPicker == nil, oldValue != nil { pickerClosed() } } }
+    var tagPicker: PickedItems? { didSet { if tagPicker == nil, oldValue != nil { pickerClosed() } } }
     var showUploadPopover: Bool = false
-    var showAccountPopover: Bool = false
+    /// The way back from the album or person on screen.
+    var pageBack: PageBack?
+    /// Goes up each time the person asks for a sync, for pages with something that a sync doesn't cover.
+    private(set) var askedSyncs = 0
     var assetsRevision: Int = 0
     /// Photos waiting for the person to confirm moving them to the Locked Folder.
     var pendingLockIds: [String] = []
@@ -291,6 +336,8 @@ final class AppState {
     private(set) var albumContentsRevision = 0
 
     // Search State
+    /// What is open. It stays as it is while results take the place of the page.
+    private(set) var searchScope = SearchScope()
     var isSearchActive: Bool = false
     var searchQuery: String = ""
     var searchMode: SearchModeChip = .smart
@@ -304,6 +351,8 @@ final class AppState {
     /// Smart search orders by best match, so its results are shown without month headers.
     private(set) var searchResultsAreRanked: Bool = false
     @ObservationIgnored private var activeSearch: ActiveSearch?
+    /// Kept for a moment, so that changing an option doesn't ask for every album again.
+    @ObservationIgnored private var idsInAnyAlbum: (ids: Set<String>, kind: SearchScope.Kind, revision: Int, loadedAt: Date)?
     @ObservationIgnored private var searchNextPage: Int?
     @ObservationIgnored private var searchRequest: Task<(records: [AssetRecord], nextPage: Int?), any Error>?
     @ObservationIgnored private var isLoadingMoreResults = false
@@ -326,7 +375,7 @@ final class AppState {
     var viewerContentRevision = 0
     /// While the open photo is pulled down, the page shows through behind it.
     var isViewerPulled = false
-    /// The info panel and the editor share the sidebar on the right.
+    /// The info panel and the editor share the sidebar on the right. While editing, the info panel takes the tools' place.
     var isSidePanelOpen: Bool { showInspector || photoEditor != nil }
 
     /// Right with the click, as the panel itself needs a moment before it moves.
@@ -365,7 +414,6 @@ final class AppState {
     let gridBridge = GridGeometryBridge()
 
     private var hasBootstrapped: Bool = false
-    private var toastTask: Task<Void, Never>?
     /// Holds the realtime connection, or waits for the server to come back.
     @ObservationIgnored private var connectionTask: Task<Void, Never>?
     @ObservationIgnored private var connectionPause: Task<Void, Never>?
@@ -405,6 +453,7 @@ final class AppState {
             }
         }
         self.uploadManager.onRunningChanged = { [weak self] isRunning, hasFailures in
+            self?.tellUploads(isRunning: isRunning)
             self?.noteActivity {
                 if isRunning { $0.uploadsStarted(at: $1) } else { $0.uploadsEnded(hasFailures: hasFailures, at: $1) }
             }
@@ -415,6 +464,7 @@ final class AppState {
         self.onOpenUploadPicker = { [weak self] in
             self?.uploadManager.openUploadPanel()
         }
+        searchScope = currentPageScope
     }
 
     var currentViewerAsset: AssetRecord? {
@@ -434,8 +484,13 @@ final class AppState {
     }
 
     var activeDisplayedGridAssets: [AssetRecord] {
-        if isSearchActive && !searchQueryOrFiltersEmpty {
-            return current(searchResults)
+        if isShowingResults {
+            return switch searchScope.kind {
+            case .trash: current(searchResults, in: [.trash])
+            case .archive: current(searchResults, in: [.archive])
+            case .favorites: current(searchResults).filter(\.isFavorite)
+            default: current(searchResults)
+            }
         }
         switch selectedSection {
         case .library:
@@ -481,6 +536,25 @@ final class AppState {
         return place == .library || place == .archive
     }
 
+    func place(of id: String) -> AssetChange.Place? { assetChanges[id]?.place }
+
+    /// For changes made here, which open pages otherwise take for ones they have already.
+    func tellPages(updated ids: Set<String>) {
+        var changes = SyncChanges()
+        changes.updated = ids
+        changes.hasDetails = true
+        for listener in pageListeners where listener.isAffected(changes) { listener.reload.yield() }
+    }
+
+    /// Tells how many files were uploaded once all of them are.
+    private func tellUploads(isRunning: Bool) {
+        let finished = Set(uploadManager.items.filter { $0.status == .completed }.compactMap(\.uploadedAssetId))
+        guard !isRunning else { return uploadsBefore = finished }
+        let new = finished.subtracting(uploadsBefore)
+        guard isWindowOpen, !new.isEmpty else { return }
+        showToast("Uploaded \(Self.items(new.count))", icon: "arrow.up.circle", actions: [showPhotoAction(new.sorted())], waits: true)
+    }
+
     /// With an album, an open page of it loads its photos again.
     func albumContentsChanged(in albumId: String? = nil) {
         staleLists.insert(.albums)
@@ -505,6 +579,9 @@ final class AppState {
             asset.isVideo ? showVideos : showImages
         }
     }
+
+    /// Search results take the place of the page. The People page only filters its list by name.
+    var isShowingResults: Bool { isSearchActive && !searchQueryOrFiltersEmpty && searchScope.kind != .people }
 
     var searchQueryOrFiltersEmpty: Bool {
         searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
@@ -787,6 +864,7 @@ final class AppState {
     }
 
     func signOut() async {
+        dropPill()
         stopConnection()
         isRejectedByServer = false
         isTryingServerAgain = false
@@ -814,7 +892,12 @@ final class AppState {
         staleLists = .exceptStacks
         clearLists()
         assetChanges = [:]
-        resetSearchResults()
+        clearSearch()
+        // Something may have finished meanwhile
+        dropPill()
+        syncProblem = nil
+        idsInAnyAlbum = nil
+        pageMemory = PageMemory()
         selectedAssetIds = []
         albums = []
         people = []
@@ -902,6 +985,7 @@ final class AppState {
     /// For Sync Now, which always shows that it did something.
     func syncNow() async {
         guard credentials != nil else { return }
+        askedSyncs += 1
         noteActivity { $0.syncAsked(at: $1) }
         await performDeltaSync(isCatchUp: true, isAskedFor: true)
     }
@@ -990,6 +1074,7 @@ final class AppState {
             }
             settings.lastSyncedAt = result.syncedAt
             isRejectedByServer = false
+            syncProblem = nil
             hasSucceeded = true
             hasNews = !result.changes.isEmpty
             if hasNews || isCatchUp { finderLocation.libraryChanged() }
@@ -1016,14 +1101,10 @@ final class AppState {
                 isStorageStale = true
                 Task { await refreshStorageIfStale() }
             }
-            // Not over the message that the photo being edited was deleted
-            if result.assetsProcessed > 0, goneWhileEditing.isEmpty {
-                showToast("Synced \(result.assetsProcessed) item\(result.assetsProcessed == 1 ? "" : "s")")
-            }
         } catch {
-            lastError = error.localizedDescription
+            // One that was still running at sign-out doesn't matter anymore
+            if credentials != nil { syncProblem = error.localizedDescription }
             if case ImmichAPIError.unauthorized = error { isRejectedByServer = true } else { Task { await checkServer() } }
-            if isWindowOpen { showToast("Sync error: \(error.localizedDescription)") }
         }
     }
 
@@ -1127,7 +1208,7 @@ final class AppState {
             }
         }
 
-        let shownPlaces: Set<AssetChange.Place> = switch isSearchActive ? .favorites : selectedSection {
+        let shownPlaces: Set<AssetChange.Place> = switch isSearchActive && ![.archive, .trash].contains(selectedSection) ? .favorites : selectedSection {
         case .library: [.library]
         case .archive: [.archive]
         case .trash: [.trash]
@@ -1252,9 +1333,9 @@ final class AppState {
 
     private func fetchList(_ list: ServerLists) async throws {
         switch list {
-        case .albums: albums = try await apiClient.fetchAlbums()
-        case .people: people = try await apiClient.fetchPeople(withHidden: false).people
-        case .tags: tags = try await apiClient.fetchTags()
+        case .albums: knownAlbums = try await apiClient.fetchAlbums()
+        case .people: people = try await apiClient.fetchPeople()
+        case .tags: knownTags = try await apiClient.fetchTags()
         case .places: cities = try await apiClient.fetchSearchCities()
         default:
             let stacks = try await apiClient.fetchStacks()
@@ -1274,7 +1355,7 @@ final class AppState {
             self.trashedAssets = collected.sorted { $0.localDateTime > $1.localDateTime }
             try? database?.upsertAssets(self.trashedAssets)
         } catch {
-            showToast("Failed to load trash: \(error.localizedDescription)")
+            showToast("Couldn't load Trash: \(error.localizedDescription)", waits: true)
         }
     }
 
@@ -1306,16 +1387,22 @@ final class AppState {
             return
         } catch {
             guard !Task.isCancelled else { return }
-            showToast("Failed to load archive: \(error.localizedDescription)")
+            showToast("Couldn't load Archive: \(error.localizedDescription)", waits: true)
         }
     }
 
     // MARK: - Search
 
     /// The running search, kept so later pages repeat exactly the same question.
-    private enum ActiveSearch {
-        case smart(SmartSearchRequest)
-        case metadata(MetadataSearchRequest)
+    private struct ActiveSearch {
+        enum Request {
+            case smart(SmartSearchRequest)
+            case metadata(MetadataSearchRequest)
+        }
+
+        var request: Request
+        /// Only these may show, where the server can't narrow the search down by itself.
+        var ids: Set<String>?
     }
 
     private func resetSearchPaging() {
@@ -1349,20 +1436,24 @@ final class AppState {
     }
 
     private func loadMoreSearchResults() async {
-        guard let page = searchNextPage, let search = activeSearch, !isLoadingMoreResults else { return }
+        guard let search = activeSearch, !isLoadingMoreResults else { return }
         let token = searchToken
         isLoadingMoreResults = true
         defer { isLoadingMoreResults = false }
         do {
-            let (records, nextPage) = try await fetchSearchPage(search, page: page)
-            // A newer search has started, so these results no longer belong on screen
-            guard token == searchToken else { return }
-            let known = Set(searchResults.map(\.id))
-            searchNextPage = nextPage
-            searchResults.append(contentsOf: records.filter { !known.contains($0.id) })
+            var known = Set(searchResults.map(\.id))
+            let enough = known.count + searchPageSize / 3
+            // A page can have little or nothing left once it is narrowed down
+            while known.count < enough, let page = searchNextPage {
+                let (records, nextPage) = try await fetchSearchPage(search, page: page)
+                // A newer search has started, so these results no longer belong on screen
+                guard token == searchToken else { return }
+                searchNextPage = nextPage
+                searchResults.append(contentsOf: records.filter { known.insert($0.id).inserted })
+            }
         } catch {
             guard token == searchToken else { return }
-            showToast("Couldn't load more results: \(error.localizedDescription)")
+            showToast("Couldn't load more results: \(error.localizedDescription)", waits: true)
             // Scrolling asks again, so pause to avoid repeating a failing request
             try? await Task.sleep(for: .seconds(3))
         }
@@ -1370,7 +1461,7 @@ final class AppState {
 
     private func fetchSearchPage(_ search: ActiveSearch, page: Int) async throws -> (records: [AssetRecord], nextPage: Int?) {
         let assets: SearchAssetsSectionDTO
-        switch search {
+        switch search.request {
         case .smart(var request):
             request.page = page
             assets = try await apiClient.searchSmart(request).assets
@@ -1378,7 +1469,9 @@ final class AppState {
             request.page = page
             assets = try await apiClient.searchMetadata(request).assets
         }
+        // While the Locked Folder is open, Immich also finds what is in it
         let records = assets.items.map { AssetRecord(from: $0) }
+            .filter { $0.visibility != AssetDestination.locked.rawValue && search.ids?.contains($0.id) != false }
         // The database feeds the Library, so photos other people shared must stay out of it.
         let myId = currentUser?.id ?? credentials?.userId
         try? database?.upsertAssets(records.filter { $0.ownerId == nil || myId == nil || $0.ownerId == myId })
@@ -1386,6 +1479,8 @@ final class AppState {
     }
 
     func performSearch() async {
+        let scope = searchScope
+        guard scope.kind != .people else { return }
         resetSearchPaging()
         guard !searchQueryOrFiltersEmpty else {
             searchResults = []
@@ -1397,38 +1492,55 @@ final class AppState {
 
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let typeFilter: String? = searchVideosOnly ? "VIDEO" : nil
-        let favFilter: Bool? = searchFavoritesOnly ? true : nil
-        let pIds: [String]? = searchPersonId.map { [$0] }
+        let favFilter: Bool? = searchFavoritesOnly || scope.kind == .favorites ? true : nil
+        // Immich looks for photos with all of them
+        let people = Set([searchPersonId, scope.kind == .person ? scope.id : nil].compactMap(\.self))
+        let pIds: [String]? = people.isEmpty ? nil : Array(people)
+        let albumIds = scope.kind == .album ? scope.id.map { [$0] } : nil
+        let tagIds = scope.kind == .tag ? scope.id.map { [$0] } : nil
+        let visibility = scope.kind == .archive ? AssetDestination.archive.rawValue : nil
+        // Any date, as it is what makes Immich search the Trash and nothing else
+        let trashedAfter = scope.kind == .trash ? "1970-01-01T00:00:00.000Z" : nil
+        let isInAnyAlbum = scope.kind == .albums || scope.kind == .shared
+        let pageSize = isInAnyAlbum ? 500 : searchPageSize
         let afterStr = searchDateAfter.map { MediaFormatting.isoStandard.string(from: $0) }
         let beforeStr = searchDateBefore.map { MediaFormatting.isoStandard.string(from: $0) }
 
         do {
-            let search: ActiveSearch
+            let query: ActiveSearch.Request
             let isRanked = searchMode == .smart && !trimmed.isEmpty
             if searchMode == .smart && !trimmed.isEmpty {
                 let req = SmartSearchRequest(
                     query: trimmed,
                     page: 1,
-                    size: searchPageSize,
+                    size: pageSize,
                     withExif: true,
                     type: typeFilter,
                     isFavorite: favFilter,
                     personIds: pIds,
+                    tagIds: tagIds,
+                    albumIds: albumIds,
                     city: searchCity,
                     takenAfter: afterStr,
-                    takenBefore: beforeStr
+                    takenBefore: beforeStr,
+                    trashedAfter: trashedAfter,
+                    visibility: visibility
                 )
-                search = .smart(req)
+                query = .smart(req)
             } else {
                 var req = MetadataSearchRequest(
                     type: typeFilter,
                     isFavorite: favFilter,
                     personIds: pIds,
+                    tagIds: tagIds,
+                    albumIds: albumIds,
                     takenAfter: afterStr,
-                    takenBefore: beforeStr
+                    takenBefore: beforeStr,
+                    trashedAfter: trashedAfter,
+                    visibility: visibility
                 )
                 req.city = searchCity
-                req.size = searchPageSize
+                req.size = pageSize
                 if !trimmed.isEmpty {
                     switch searchMode {
                     case .ocr:
@@ -1439,9 +1551,21 @@ final class AppState {
                         req.description = trimmed
                     }
                 }
-                search = .metadata(req)
+                query = .metadata(req)
             }
-            let request = Task { try await fetchSearchPage(search, page: 1) }
+            var search = ActiveSearch(request: query)
+            if isInAnyAlbum {
+                if let known = idsInAnyAlbum, known.kind == scope.kind, known.revision == albumContentsRevision, known.loadedAt.timeIntervalSinceNow > -60 {
+                    search.ids = known.ids
+                } else {
+                    let revision = albumContentsRevision
+                    let ids = try await idsInAlbums(shared: scope.kind == .shared)
+                    guard token == searchToken else { return }
+                    idsInAnyAlbum = (ids, scope.kind, revision, Date())
+                    search.ids = ids
+                }
+            }
+            let request = Task { [search] in try await fetchSearchPage(search, page: 1) }
             searchRequest = request
             let (records, nextPage) = try await request.value
             guard token == searchToken else { return }
@@ -1450,9 +1574,10 @@ final class AppState {
             searchResultsAreRanked = isRanked
             searchResults = records
             gridBridge.jumpToY(0)
+            if search.ids != nil, records.count < searchPageSize { await loadMoreSearchResults() }
         } catch {
             guard token == searchToken else { return }
-            showToast("Search failed: \(error.localizedDescription)")
+            showToast("Couldn't search: \(error.localizedDescription)", waits: true)
         }
     }
 
@@ -1501,21 +1626,38 @@ final class AppState {
         guard !assets.isEmpty else { return }
         let ids = assets.map(\.id)
         let targetFavorite = !assets.allSatisfy { assetChanges[$0.id]?.isFavorite ?? $0.isFavorite }
+        // A mixed selection has some that stay as they are
+        let changed = assets.filter { (assetChanges[$0.id]?.isFavorite ?? $0.isFavorite) != targetFavorite }.map(\.id)
         do {
-            try await whileWaiting(for: ids, kind: .favorite) {
-                if ids.count == 1, let single = ids.first {
-                    _ = try await apiClient.updateAsset(id: single, update: AssetUpdateRequest(isFavorite: targetFavorite))
-                } else {
-                    try await apiClient.bulkUpdateAssets(BulkAssetUpdateRequest(ids: ids, isFavorite: targetFavorite))
+            try await setFavorite(ids, targetFavorite)
+            let what = ids.count == 1 ? "" : " \(Self.items(changed.count))"
+            showToast(
+                targetFavorite ? "Added\(what) to Favorites" : "Removed\(what) from Favorites",
+                icon: targetFavorite ? "heart.fill" : "heart.slash",
+                undo: UndoStep(title: targetFavorite ? "Add to Favorites" : "Remove from Favorites") { [self] in
+                    let ids = changed.filter { (assetChanges[$0]?.isFavorite ?? targetFavorite) == targetFavorite }
+                    let done = try await Self.withoutRefused(ids) { try await setFavorite($0, !targetFavorite) }
+                    return try Self.undone(done.count, of: changed.count) {
+                        targetFavorite ? "Removed \($0) from Favorites" : "Added \($0) to Favorites again"
+                    }
                 }
-            }
-            try? database?.setAssetsFavorite(ids: ids, isFavorite: targetFavorite)
-            applyLocalFavorite(ids: Set(ids), value: targetFavorite)
-            if selectedSection == .favorites, !targetFavorite, !isSearchActive { selectedAssetIds.subtract(ids) }
-            showToast(targetFavorite ? "Added to Favorites" : "Removed from Favorites")
+            )
         } catch {
-            showToast("Favorite update failed: \(error.localizedDescription)")
+            showToast("Couldn't update favorites: \(error.localizedDescription)", actions: [.tryAgain { await self.toggleFavorite(assets) }])
         }
+    }
+
+    private func setFavorite(_ ids: [String], _ isFavorite: Bool) async throws {
+        try await whileWaiting(for: ids, kind: .favorite) {
+            if ids.count == 1, let single = ids.first {
+                _ = try await apiClient.updateAsset(id: single, update: AssetUpdateRequest(isFavorite: isFavorite))
+            } else {
+                try await apiClient.bulkUpdateAssets(BulkAssetUpdateRequest(ids: ids, isFavorite: isFavorite))
+            }
+        }
+        try? database?.setAssetsFavorite(ids: ids, isFavorite: isFavorite)
+        applyLocalFavorite(ids: Set(ids), value: isFavorite)
+        if selectedSection == .favorites, !isFavorite { selectedAssetIds.subtract(ids) }
     }
 
     private func applyLocalFavorite(ids: Set<String>, value: Bool) {
@@ -1541,21 +1683,42 @@ final class AppState {
     }
 
     /// The photos leave every page once the server has confirmed it.
+    /// - Parameters:
+    ///   - alsoUndo: What else to put back once the photos are.
+    ///   - retry: What to try again when it fails, instead of only this.
     @discardableResult
-    func moveToTrash(ids: [String], force: Bool = false) async -> Bool {
+    func moveToTrash(
+        ids: [String], force: Bool = false, message: String? = nil,
+        alsoUndo: (@MainActor () async -> Void)? = nil, retry: (@MainActor () async -> Void)? = nil
+    ) async -> Bool {
         let ids = ids.filter { !isBeingRemoved($0) }
         guard !ids.isEmpty else { return false }
         do {
+            // Without a trash on the server, there is nothing to bring them back from
+            async let hasTrash = force ? false : (try? await apiClient.isTrashEnabled()) ?? true
             try await delete(ids, force: force)
-            showToast(force ? "Deleted permanently" : "Moved \(ids.count) item\(ids.count == 1 ? "" : "s") to Trash")
+            if await hasTrash {
+                showToast(message ?? "Moved \(Self.items(ids.count)) to Trash", icon: "trash", undo: UndoStep(title: "Move to Trash") { [self] in
+                    let trashed = ids.filter { place(of: $0) == nil || place(of: $0) == .trash }
+                    let done = try await Self.withoutRefused(trashed) { try await restore($0) }
+                    let text = try Self.undone(done.count, of: ids.count) { "Restored \($0)" }
+                    await alsoUndo?()
+                    return text
+                })
+            } else {
+                lastUndo = nil
+                showToast("Deleted \(Self.items(ids.count)) permanently", icon: "trash")
+            }
             return true
         } catch {
-            showToast("Delete failed: \(error.localizedDescription)")
+            // Deleting for good is asked about each time
+            let again = PillAction.tryAgain { if let retry { await retry() } else { await self.moveToTrash(ids: ids) } }
+            showToast("Couldn't delete: \(error.localizedDescription)", actions: force ? [] : [again])
             return false
         }
     }
 
-    private func delete(_ ids: [String], force: Bool) async throws {
+    func delete(_ ids: [String], force: Bool) async throws {
         let idSet = Set(ids)
         try await whileWaiting(for: ids) { try await apiClient.deleteAssets(ids: ids, force: force) }
         if force {
@@ -1582,33 +1745,6 @@ final class AppState {
         return AlbumContents(ids: own.map(\.id), othersCount: assets.count - own.count, isPermanent: try await !isTrashEnabled)
     }
 
-    /// Deletes an album, after moving `contents` to the trash. The album is kept when that fails.
-    func deleteAlbum(id: String, movingToTrash contents: [String] = []) async -> Bool {
-        if !contents.isEmpty {
-            guard !contents.contains(where: isBeingRemoved) else {
-                showToast("Some of these items are still being moved. Try again in a moment.")
-                return false
-            }
-            do {
-                try await delete(contents, force: false)
-            } catch {
-                showToast("The album was kept, because its items couldn't be moved to the trash: \(error.localizedDescription)", duration: 6)
-                return false
-            }
-        }
-        do {
-            try await apiClient.deleteAlbum(id: id)
-        } catch {
-            showToast(contents.isEmpty
-                ? "Delete failed: \(error.localizedDescription)"
-                : "The items were moved to the trash, but the album couldn't be deleted: \(error.localizedDescription)", duration: 6)
-            return false
-        }
-        selectedAssetIds.removeAll()
-        showToast(contents.isEmpty ? "Deleted album" : "Deleted album and moved \(contents.count) item\(contents.count == 1 ? "" : "s") to Trash")
-        return true
-    }
-
     /// Shows the next photo if the open one is gone, otherwise stays on it.
     private func removeFromViewer(_ ids: Set<String>) {
         guard let current = currentViewerAsset, viewerAssets.contains(where: { ids.contains($0.id) }) else { return }
@@ -1631,7 +1767,7 @@ final class AppState {
     private func isGoneFromViewer(_ id: String) -> Bool {
         switch assetChanges[id]?.place {
         case .deleted: true
-        case .trash: isSearchActive || selectedSection != .trash
+        case .trash: selectedSection != .trash
         case .locked: isSearchActive || selectedSection != .lockedFolder
         default: false
         }
@@ -1667,13 +1803,28 @@ final class AppState {
         let ids = ids.filter { !isBeingRemoved($0) }
         guard !ids.isEmpty else { return false }
         do {
-            try await whileWaiting(for: ids) { try await apiClient.restoreTrashAssets(ids: ids) }
-            didRestore(ids)
-            showToast("Restored \(ids.count) item\(ids.count == 1 ? "" : "s")")
+            try await restore(ids)
+            showToast("Restored \(Self.items(ids.count))", icon: "arrow.up.bin", undo: undoRestoring(ids))
             return true
         } catch {
-            showToast("Restore failed: \(error.localizedDescription)")
+            showToast("Couldn't restore: \(error.localizedDescription)", actions: [.tryAgain { await self.restoreFromTrash(ids: ids) }])
             return false
+        }
+    }
+
+    private func restore(_ ids: [String]) async throws {
+        try await whileWaiting(for: ids) { try await apiClient.restoreTrashAssets(ids: ids) }
+        didRestore(ids)
+    }
+
+    private func undoRestoring(_ ids: [String]) -> UndoStep {
+        UndoStep(title: "Restore") { [self] in
+            guard try await apiClient.isTrashEnabled() else {
+                throw UndoProblem(errorDescription: "The server's trash is off, so this would delete them for good.")
+            }
+            let restored = ids.filter { ![.trash, .deleted, .locked].contains(place(of: $0)) }
+            let done = try await Self.withoutRefused(restored) { try await delete($0, force: false) }
+            return try Self.undone(done.count, of: ids.count) { "Moved \($0) back to Trash" }
         }
     }
 
@@ -1681,6 +1832,7 @@ final class AppState {
         try? database?.markAssetsTrashed(ids: ids, trashed: false)
         trashedDuringSync.subtract(ids)
         selectedAssetIds.subtract(ids)
+        if searchScope.kind == .trash { searchResults.removeAll { ids.contains($0.id) } }
         setPlace(nil, of: ids)
         updateFromDatabase(Set(ids))
         albumContentsChanged()
@@ -1695,9 +1847,9 @@ final class AppState {
             try await whileWaiting(for: ids) { try await apiClient.restoreAllTrash(ids) }
             didRestore(ids)
             await performDeltaSync()
-            showToast("Restored all items from Trash")
+            showToast("Restored all items from Trash", icon: "arrow.up.bin", undo: ids.isEmpty ? nil : undoRestoring(ids))
         } catch {
-            showToast("Restore all failed: \(error.localizedDescription)")
+            showToast("Couldn't restore everything: \(error.localizedDescription)", actions: [.tryAgain { await self.restoreAllTrash() }])
         }
     }
 
@@ -1711,9 +1863,10 @@ final class AppState {
             selectedAssetIds.subtract(ids)
             updateFromDatabase(Set(ids))
             storageChanged()
-            showToast("Trash emptied")
+            lastUndo = nil
+            showToast("Emptied the Trash", icon: "trash.slash")
         } catch {
-            showToast("Empty trash failed: \(error.localizedDescription)")
+            showToast("Couldn't empty Trash: \(error.localizedDescription)")
         }
     }
 
@@ -1721,18 +1874,25 @@ final class AppState {
     func removeFromAlbum(id: String, assetIds: [String]) async -> Set<String> {
         let ids = assetIds.filter { !isBeingRemoved($0) }
         guard !ids.isEmpty else { return [] }
+        let album = albums.first { $0.id == id } ?? pageMemory.sharedAlbum.flatMap { $0.id == id ? $0 : nil }
         do {
             let results = try await whileWaiting(for: ids) {
                 try await apiClient.removeAssetsFromAlbum(albumId: id, assetIds: ids)
             }
             let removed = Set(results.filter(\.success).map(\.id))
             selectedAssetIds.subtract(removed)
+            if searchScope.id == id { searchResults.removeAll { removed.contains($0.id) } }
             if !removed.isEmpty { albumContentsChanged() }
-            showToast(removed.count == ids.count
-                ? "Removed \(ids.count) item(s)" : "Removed \(removed.count) of \(ids.count) items. Immich refused the others.")
+            let change = MembershipChange(kind: .album, id: id, name: album?.albumName ?? "the album", removed: removed, cover: album?.albumThumbnailAssetId)
+            showToast(
+                removed.count == ids.count ? change.text : "Removed \(removed.count) of \(Self.items(ids.count)). Immich refused the others.",
+                icon: "rectangle.stack.badge.minus", undo: removed.isEmpty ? nil : undoStep("Remove from Album", for: [change])
+            )
             return removed
         } catch {
-            showToast("Remove failed: \(error.localizedDescription)")
+            showToast("Couldn't remove: \(error.localizedDescription)", actions: [.tryAgain { [self] in
+                if !(await removeFromAlbum(id: id, assetIds: ids)).isEmpty { albumContentsChanged(in: id) }
+            }])
             return []
         }
     }
@@ -1754,7 +1914,7 @@ final class AppState {
             }
             showToast("Downloaded \(file.lastPathComponent)", duration: 5.0, revealFileURL: file)
         } catch {
-            showToast("Download failed: \(error.localizedDescription)")
+            showToast("Couldn't download: \(error.localizedDescription)", actions: [.tryAgain { await self.downloadOriginal(asset, to: destURL) }])
         }
     }
 
@@ -1777,7 +1937,7 @@ final class AppState {
     func downloadOriginals(_ assets: [AssetRecord], to folderURL: URL) async {
         let ids = downloads.add(assets.map { DownloadFile(size: $0.fileSizeInByte, folder: folderURL) })
         do {
-            showToast("Downloading \(assets.count) items…")
+            showToast("Downloading \(assets.count) items…", icon: "arrow.down.circle")
             var lastSavedURL: URL?
             let fm = FileManager.default
             for (asset, id) in zip(assets, ids) {
@@ -1795,7 +1955,7 @@ final class AppState {
             showToast("Downloaded \(assets.count) items", duration: 5.0, revealFileURL: lastSavedURL ?? folderURL)
         } catch {
             downloads.failWaiting(ids, error)
-            showToast("Download failed: \(error.localizedDescription)")
+            showToast("Couldn't download: \(error.localizedDescription)", actions: [.tryAgain { await self.downloadOriginals(assets, to: folderURL) }])
         }
     }
 
@@ -1815,13 +1975,13 @@ final class AppState {
             }
         }
         do {
-            showToast("Preparing archive…")
+            showToast("Preparing archive…", icon: "arrow.down.circle")
             _ = try await downloads.run(id) { [apiClient] in
                 try await apiClient.downloadArchive(assetIds: assetIds, destinationURL: destURL, probe: $0)
             }
             showToast("Downloaded \(destURL.lastPathComponent)", duration: 5.0, revealFileURL: destURL)
         } catch {
-            showToast("Archive download failed: \(error.localizedDescription)")
+            showToast("Couldn't download the archive: \(error.localizedDescription)")
         }
     }
 
@@ -1898,30 +2058,41 @@ final class AppState {
     func moveAssets(ids: [String], to destination: AssetDestination) async {
         let ids = ids.filter { !isBeingRemoved($0) }
         guard !ids.isEmpty else { return }
-        let idSet = Set(ids)
+        let old = places(of: ids).filter { $0.value != destination }
         do {
-            try await whileWaiting(for: ids) {
-                try await apiClient.bulkUpdateAssets(BulkAssetUpdateRequest(ids: ids, visibility: destination.rawValue))
-            }
-            try? database?.setAssetsVisibility(ids: ids, visibility: destination.rawValue)
-            selectedAssetIds.subtract(idSet)
-            if destination == .locked {
-                searchResults.removeAll { idSet.contains($0.id) }
-            } else {
-                for i in searchResults.indices where idSet.contains(searchResults[i].id) {
-                    searchResults[i].visibility = destination.rawValue
-                }
-            }
-            setPlace(AssetChange.Place(destination), of: ids)
-            updateFromDatabase(idSet)
-            // Immich takes locked photos out of every album
-            if destination == .locked { albumContentsChanged() }
-            showToast("Moved \(ids.count) item\(ids.count == 1 ? "" : "s") to \(destination.title)")
+            // Immich takes locked photos out of every album. Only a session can be unlocked again, not an API key.
+            var albums: [MembershipChange]? = []
+            if destination == .locked { albums = credentials?.authMode == .apiKey ? nil : try await whileWaiting(for: ids) { await albumsLosing(ids) } }
+            try await setVisibility(of: ids, to: destination)
+            lastUndo = nil
+            showToast(
+                "Moved \(Self.items(ids.count)) to \(destination.title)", icon: destination == .library ? "tray.and.arrow.up" : destination.systemImage,
+                undo: old.isEmpty ? nil : albums.map { undoMove(from: destination, to: old, albums: $0) }
+            )
             // Covers photos this Mac had no record of, such as ones coming out of the Locked Folder
             await performDeltaSync()
         } catch {
-            showToast("Move failed: \(error.localizedDescription)")
+            showToast("Couldn't move: \(error.localizedDescription)", actions: [.tryAgain { await self.moveAssets(ids: ids, to: destination) }])
         }
+    }
+
+    func setVisibility(of ids: [String], to destination: AssetDestination) async throws {
+        let idSet = Set(ids)
+        try await whileWaiting(for: ids) {
+            try await apiClient.bulkUpdateAssets(BulkAssetUpdateRequest(ids: ids, visibility: destination.rawValue))
+        }
+        try? database?.setAssetsVisibility(ids: ids, visibility: destination.rawValue)
+        selectedAssetIds.subtract(idSet)
+        if destination == .locked {
+            searchResults.removeAll { idSet.contains($0.id) }
+        } else {
+            for i in searchResults.indices where idSet.contains(searchResults[i].id) {
+                searchResults[i].visibility = destination.rawValue
+            }
+        }
+        setPlace(AssetChange.Place(destination), of: ids)
+        updateFromDatabase(idSet)
+        if destination == .locked { albumContentsChanged() }
     }
 
     // MARK: - Skipped uploads
@@ -2059,25 +2230,6 @@ final class AppState {
         viewerAssets = []
         viewerCurrentIndex = 0
         showInspector = false
-    }
-
-    // MARK: - Toasts
-
-    func showToast(_ message: String, duration: TimeInterval = 3.0, revealFileURL: URL? = nil) {
-        toastTask?.cancel()
-        withAnimation(.easeOut(duration: 0.16)) {
-            statusToast = message
-            statusToastFileURL = revealFileURL
-        }
-        toastTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(duration))
-            if !Task.isCancelled {
-                withAnimation(.easeIn(duration: 0.2)) {
-                    self.statusToast = nil
-                    self.statusToastFileURL = nil
-                }
-            }
-        }
     }
 }
 

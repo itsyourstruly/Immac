@@ -12,17 +12,19 @@ struct SharedSectionView: View {
 
     @State private var tab: Tab = .albums
     @State private var selectedAlbum: AlbumDTO?
-    @State private var sharedAlbums: [AlbumDTO] = []
+    @State private var loadedAlbums: [AlbumDTO] = []
+    private var sharedAlbums: [AlbumDTO] { loadedAlbums.filter { !appState.hiddenIds.contains($0.id) } }
     @State private var partners: [PartnerDTO] = []
-    @State private var sharedLinks: [SharedLinkDTO] = []
+    @State private var loadedLinks: [SharedLinkDTO] = []
+    private var sharedLinks: [SharedLinkDTO] { loadedLinks.filter { !appState.hiddenIds.contains($0.id) } }
     @State private var isLoading = false
 
     private let columns = [GridItem(.adaptive(minimum: 190, maximum: 260), spacing: 18)]
 
     init(appState: AppState) {
         self.appState = appState
-        _tab = State(initialValue: appState.remembered(\.sharedTab) ?? .albums)
-        _selectedAlbum = State(initialValue: appState.remembered(\.sharedAlbum) ?? nil)
+        _tab = State(initialValue: appState.remembered(\.sharedTab))
+        _selectedAlbum = State(initialValue: appState.remembered(\.sharedAlbum))
     }
 
     var body: some View {
@@ -52,31 +54,13 @@ struct SharedSectionView: View {
         .onChange(of: appState.albumContentsRevision) {
             Task { await loadSharedAlbums() }
         }
+        .onChange(of: appState.askedSyncs) {
+            Task { await loadAll(isQuiet: true) }
+        }
     }
 
     private var overview: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Picker("Shared", selection: $tab) {
-                    ForEach(Tab.allCases) { t in
-                        Text(t.rawValue).tag(t)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 380)
-                Spacer()
-                Button {
-                    Task { await loadAll() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
-            }
-            .padding(16)
-
-            Divider()
-
+        Group {
             if isLoading {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -162,16 +146,13 @@ struct SharedSectionView: View {
                                                 let urlStr = "\(ImmichAPIClient.displayServerURL(from: base))/share/\(link.key)"
                                                 NSPasteboard.general.clearContents()
                                                 NSPasteboard.general.setString(urlStr, forType: .string)
-                                                appState.showToast("Copied share link")
+                                                appState.showToast("Copied share link", icon: "link")
                                             }
                                         }
                                         .buttonStyle(.bordered)
                                         Button(role: .destructive) {
-                                            Task {
-                                                try? await appState.apiClient.deleteSharedLink(id: link.id)
-                                                sharedLinks.removeAll { $0.id == link.id }
-                                                appState.showToast("Deleted shared link")
-                                            }
+                                            let name = link.description.flatMap { $0.isEmpty ? nil : $0 } ?? link.album?.albumName
+                                            appState.deleteSharedLink(id: link.id, name: name)
                                         } label: {
                                             Image(systemName: "trash")
                                         }
@@ -187,25 +168,44 @@ struct SharedSectionView: View {
                 }
             }
         }
+        .toolbar {
+            if !appState.isViewerVisible {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Picker("Shared", selection: $tab) {
+                            ForEach(Tab.allCases) { t in
+                                Text(t.rawValue).tag(t)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                        .labelsHidden()
+                    } label: {
+                        Image(systemName: "person.2.crop.square.stack")
+                    }
+                    .help(tab.rawValue)
+                }
+                .sharedBackgroundVisibility(.hidden)
+            }
+        }
     }
 
     private func loadSharedAlbums() async {
         // Immich v3+ ignores the `shared` query and returns every album, so filter here too.
         if let list = try? await appState.apiClient.fetchAlbums(shared: true) {
             let shared = list.filter { $0.shared != false }
-            if shared != sharedAlbums { sharedAlbums = shared }
+            if shared != loadedAlbums { loadedAlbums = shared }
             if let album = selectedAlbum, let latest = shared.first(where: { $0.id == album.id }) { selectedAlbum = latest }
         }
     }
 
-    private func loadAll() async {
-        isLoading = true
+    private func loadAll(isQuiet: Bool = false) async {
+        if !isQuiet { isLoading = true }
         defer { isLoading = false }
         async let a: Void = loadSharedAlbums()
         async let p = try? appState.apiClient.fetchPartners(direction: "shared-by")
         async let l = try? appState.apiClient.fetchSharedLinks()
         let (_, sp, sl) = await (a, p, l)
         if let sp { partners = sp }
-        if let sl { sharedLinks = sl }
+        if let sl { loadedLinks = sl }
     }
 }

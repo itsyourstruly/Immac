@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreImage
 import Observation
 import SwiftUI
 
@@ -14,6 +15,8 @@ final class VideoEditPlayer {
 
     @ObservationIgnored private let asset: AVURLAsset
     @ObservationIgnored private var clip = VideoClip()
+    @ObservationIgnored private var color = PhotoColor()
+    @ObservationIgnored private var coloring: Task<Void, Never>?
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var seekTarget: Double?
     @ObservationIgnored private var isSeeking = false
@@ -55,6 +58,31 @@ final class VideoEditPlayer {
         if !range.contains(currentTime) {
             pause()
             seek(to: min(max(currentTime, range.lowerBound), range.upperBound))
+        }
+    }
+
+    /// Shows the video in other colors. While they are being put in place, only the newest ones are kept.
+    func apply(_ newColor: PhotoColor) {
+        guard newColor != color else { return }
+        color = newColor
+        guard coloring == nil else { return }
+        coloring = Task {
+            var shown: PhotoColor?
+            while shown != color {
+                let color = color
+                shown = color
+                var composition: AVVideoComposition?
+                if !color.isNeutral {
+                    composition = try? await AVVideoComposition(applyingFiltersTo: asset) { request in
+                        AVCIImageFilteringResult(resultImage: color.apply(to: request.sourceImage))
+                    }
+                }
+                player.currentItem?.videoComposition = composition
+                // A video that isn't playing shows its frame anew
+                if player.rate == 0 { seek(to: currentTime) }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            coloring = nil
         }
     }
 

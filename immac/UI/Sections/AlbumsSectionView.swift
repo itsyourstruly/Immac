@@ -12,7 +12,7 @@ struct AlbumsSectionView: View {
 
     init(appState: AppState) {
         self.appState = appState
-        _selectedAlbum = State(initialValue: appState.remembered(\.album) ?? nil)
+        _selectedAlbum = State(initialValue: appState.remembered(\.album))
     }
 
     var body: some View {
@@ -29,22 +29,6 @@ struct AlbumsSectionView: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        HStack {
-                            Text("Albums")
-                                .font(.title2.weight(.semibold))
-                            Spacer()
-                            if appState.capabilities.canCreateAlbums {
-                                Button {
-                                    newAlbumName = ""
-                                    newAlbumDesc = ""
-                                    showCreateSheet = true
-                                } label: {
-                                    Label("New Album", systemImage: "plus")
-                                }
-                                .buttonStyle(.borderedProminent)
-                            }
-                        }
-
                         if appState.albums.isEmpty {
                             EmptyPageView("No Albums")
                                 .padding(.top, 60)
@@ -62,9 +46,30 @@ struct AlbumsSectionView: View {
                     }
                     .padding(20)
                 }
+                .toolbar {
+                    if !appState.isViewerVisible, appState.capabilities.canCreateAlbums {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button {
+                                newAlbumName = ""
+                                newAlbumDesc = ""
+                                showCreateSheet = true
+                            } label: {
+                                Image(systemName: "plus")
+                                    .toolbarIconColor(.blue)
+                            }
+                            .help("New Album")
+                        }
+                        .sharedBackgroundVisibility(.hidden)
+                    }
+                }
             }
         }
         .onChange(of: selectedAlbum, initial: true) { appState.pageMemory.album = selectedAlbum }
+        .onChange(of: appState.albumToOpen, initial: true) {
+            guard let album = appState.albumToOpen else { return }
+            appState.albumToOpen = nil
+            selectedAlbum = album
+        }
         .onChange(of: appState.albums) { _, albums in
             guard let album = selectedAlbum, let latest = albums.first(where: { $0.id == album.id }) else { return }
             selectedAlbum = latest
@@ -85,7 +90,10 @@ struct AlbumsSectionView: View {
                             )
                             appState.albums.insert(created, at: 0)
                             showCreateSheet = false
-                            appState.showToast("Created \"\(created.albumName)\"")
+                            appState.showToast(
+                                "Created \(AppState.quoted(created.albumName))", icon: "rectangle.stack.badge.plus",
+                                actions: [appState.showAlbumAction(created.id)]
+                            )
                         } catch {
                             appState.showToast("Couldn't create \"\(newAlbumName)\": \(error.localizedDescription)")
                         }
@@ -157,65 +165,7 @@ struct AlbumDetailView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Button {
-                    appState.selectedAssetIds.removeAll()
-                    onBack()
-                } label: {
-                    Label(backTitle, systemImage: "chevron.left")
-                }
-                .buttonStyle(.bordered)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(album.albumName)
-                        .font(.headline)
-                    if let desc = album.description, !desc.isEmpty {
-                        Text(desc)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Spacer()
-
-                if canEdit {
-                    Button {
-                        editName = album.albumName
-                        editDescription = album.description ?? ""
-                        showEditSheet = true
-                    } label: {
-                        Label("Edit", systemImage: "pencil")
-                    }
-                    .buttonStyle(.bordered)
-
-                    if !appState.selectedAssetIds.isEmpty {
-                        Button("Remove Selected", role: .destructive) {
-                            Task { await removeSelected() }
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                } else {
-                    Label("View Only", systemImage: "eye")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                if isOwner {
-                    Button(role: .destructive) {
-                        confirmDelete = true
-                    } label: {
-                        Image(systemName: "trash")
-                    }
-                    .buttonStyle(.bordered)
-                    .help("Delete Album")
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-
-            Divider()
-
+        Group {
             if isLoadingAssets {
                 ProgressView("Loading album…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -267,6 +217,48 @@ struct AlbumDetailView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .selectionBar(appState, assets: albumAssets, extra: canEdit ? SelectionBarExtra(
+            title: "Remove from Album", systemImage: "rectangle.stack.badge.minus"
+        ) { ids in Task { await remove(ids) } } : nil)
+        .pageBack(to: backTitle, in: appState, onBack: onBack)
+        .toolbar {
+            if !appState.isViewerVisible {
+                ToolbarItem(placement: .principal) {
+                    PageName(name: album.albumName)
+                        .help(album.description.flatMap { $0.isEmpty ? nil : $0 } ?? album.albumName)
+                }
+                .sharedBackgroundVisibility(.hidden)
+
+                if canEdit {
+                    ToolbarItem(placement: .primaryAction) {
+                        // The toolbar can hold on to its buttons, so they don't hold on to the album's photos
+                        Button { [album, name = $editName, description = $editDescription, isShown = $showEditSheet] in
+                            name.wrappedValue = album.albumName
+                            description.wrappedValue = album.description ?? ""
+                            isShown.wrappedValue = true
+                        } label: {
+                            Image(systemName: "pencil")
+                        }
+                        .help("Edit Album")
+                    }
+                    .sharedBackgroundVisibility(.hidden)
+                }
+
+                if isOwner {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(role: .destructive) { [isShown = $confirmDelete] in
+                            isShown.wrappedValue = true
+                        } label: {
+                            Image(systemName: "trash")
+                                .toolbarIconColor(.red)
+                        }
+                        .help("Delete Album")
+                    }
+                    .sharedBackgroundVisibility(.hidden)
+                }
+            }
+        }
         .task {
             await appState.loadAndFollow(showsOthers: album.isSharedWithPeople) { changes in
                 changes.albums.contains(album.id) || !changes.restored.isEmpty || !changes.othersUpdated.isEmpty
@@ -292,7 +284,8 @@ struct AlbumDetailView: View {
         .modifier(AlbumDeletePrompt(
             appState: appState, isPresented: $confirmDelete, album: album, offersContents: hasContentsToDelete
         ) { _, contents in
-            Task { await deleteAlbum(movingToTrash: contents) }
+            appState.deleteAlbum(album, movingToTrash: contents)
+            onBack()
         })
     }
 
@@ -311,35 +304,31 @@ struct AlbumDetailView: View {
             if assets != loadedAssets { loadedAssets = assets }
             if let state { loadedState = state }
         } catch {
-            if !isQuiet, !Task.isCancelled { appState.showToast("Couldn't open album: \(error.localizedDescription)") }
+            if !isQuiet, !Task.isCancelled { appState.showToast("Couldn't open album: \(error.localizedDescription)", waits: true) }
             throw error
         }
     }
 
     private func saveEdits() async {
         do {
-            album = try await appState.apiClient.updateAlbum(
-                id: album.id,
-                update: UpdateAlbumRequest(albumName: editName, description: editDescription)
+            album = try await appState.changeAlbum(
+                album, UpdateAlbumRequest(albumName: editName, description: editDescription), message: "Changed \(AppState.quoted(editName))"
             )
             showEditSheet = false
-            appState.showToast("Updated album")
             await onChanged()
         } catch {
-            appState.showToast("Update failed: \(error.localizedDescription)")
+            appState.showToast("Couldn't update the album: \(error.localizedDescription)")
         }
     }
 
     private func setCover(assetId: String) async {
         do {
-            album = try await appState.apiClient.updateAlbum(
-                id: album.id,
-                update: UpdateAlbumRequest(albumThumbnailAssetId: assetId)
+            album = try await appState.changeAlbum(
+                album, UpdateAlbumRequest(albumThumbnailAssetId: assetId), message: "Changed the album's cover"
             )
-            appState.showToast("Album cover updated")
             await onChanged()
         } catch {
-            appState.showToast("Couldn't set album cover: \(error.localizedDescription)")
+            appState.showToast("Couldn't set album cover: \(error.localizedDescription)", actions: [.tryAgain { await setCover(assetId: assetId) }])
         }
     }
 
@@ -347,14 +336,8 @@ struct AlbumDetailView: View {
         appState.capabilities.canDelete && (isLoadingAssets ? (album.assetCount ?? 0) > 0 : !albumAssets.isEmpty)
     }
 
-    private func deleteAlbum(movingToTrash contents: [String]) async {
-        guard await appState.deleteAlbum(id: album.id, movingToTrash: contents) else { return }
-        await onChanged()
-        onBack()
-    }
-
-    private func removeSelected() async {
-        let removed = await appState.removeFromAlbum(id: album.id, assetIds: Array(appState.selectedAssetIds))
+    private func remove(_ ids: [String]) async {
+        let removed = await appState.removeFromAlbum(id: album.id, assetIds: ids)
         if !removed.isEmpty { loadedAssets.removeAll { removed.contains($0.id) } }
     }
 }
@@ -387,7 +370,7 @@ struct AlbumCardView: View {
                 .lineLimit(1)
 
             HStack(spacing: 6) {
-                Text("\(album.assetCount ?? 0) items")
+                Text("\(album.assetCount ?? 0) item\(album.assetCount == 1 ? "" : "s")")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if album.shared == true {

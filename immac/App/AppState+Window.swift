@@ -37,6 +37,8 @@ extension AppState {
     /// Syncing, uploads, downloads and watched folders go on.
     func closeWindowContents() {
         guard isWindowOpen else { return }
+        sendWaitingDeletion()
+        pillHoverChanged(false)
         guard photoEditor?.quitWarning == nil else {
             // The edit stays as it is until the window is opened again, or until it is saved
             withObservationTracking { _ = photoEditor?.quitWarning } onChange: { [weak self] in
@@ -61,7 +63,6 @@ extension AppState {
         closeViewerImmediately()
         selectedAssetIds = selection
         showUploadPopover = false
-        showAccountPopover = false
         isWindowOpen = false
         clearLists()
         gridBridge.releaseViews()
@@ -100,7 +101,6 @@ extension AppState {
         let memory = windowMemory
         windowMemory = WindowMemory()
         isWindowOpen = true
-        isRestoringPage = true
         gridBridge.initialScrollY = memory.gridScrollY
         reloadFromDatabase()
         if let viewer = memory.viewer { restoreViewer(viewer) }
@@ -123,7 +123,6 @@ extension AppState {
                 try? await Task.sleep(for: .milliseconds(50))
             }
             gridBridge.initialScrollY = nil
-            isRestoringPage = false
         }
         windowContentsOpened()
     }
@@ -155,8 +154,6 @@ extension AppState {
         return largest
     }
 
-    /// What the page showed before the window was closed, or `nil` when it is opened in any other way.
-    func remembered<Value>(_ value: KeyPath<PageMemory, Value>) -> Value? {
-        isRestoringPage ? pageMemory[keyPath: value] : nil
-    }
+    /// What the page showed before the window was closed or search results took its place. Choosing another page forgets it.
+    func remembered<Value>(_ value: KeyPath<PageMemory, Value>) -> Value { pageMemory[keyPath: value] }
 }

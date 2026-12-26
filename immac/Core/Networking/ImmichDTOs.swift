@@ -483,6 +483,7 @@ struct AssetUpdateRequest: Codable, Sendable {
 
 struct BulkAssetUpdateRequest: Codable, Sendable {
     let ids: [String]
+    var duplicateId: String?
     var isFavorite: Bool?
     var isArchived: Bool?
     var visibility: String?
@@ -495,6 +496,8 @@ struct BulkAssetUpdateRequest: Codable, Sendable {
 struct AuthStatusDTO: Codable, Sendable {
     /// Whether the account has a PIN code, which the Locked Folder needs.
     let pinCode: Bool?
+    /// Whether the PIN was entered a short while ago.
+    let isElevated: Bool?
 }
 
 struct BulkAssetIdsRequest: Codable, Sendable {
@@ -1184,11 +1187,15 @@ struct SmartSearchRequest: Codable, Sendable {
     var isFavorite: Bool?
     var isArchived: Bool?
     var personIds: [String]?
+    var tagIds: [String]?
+    var albumIds: [String]?
     var city: String?
     var state: String?
     var country: String?
     var takenAfter: String?
     var takenBefore: String?
+    var trashedAfter: String?
+    var visibility: String?
 }
 
 struct MetadataSearchRequest: Codable, Sendable {
@@ -1210,6 +1217,7 @@ struct MetadataSearchRequest: Codable, Sendable {
     var takenAfter: String?
     var takenBefore: String?
     var updatedAfter: String?
+    var trashedAfter: String?
     var visibility: String?
     var withExif: Bool = true
     var page: Int = 1

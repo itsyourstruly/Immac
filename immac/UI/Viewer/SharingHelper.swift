@@ -8,7 +8,7 @@ enum SharingHelper {
     /// Copies the original image or video to the macOS clipboard (`Cmd+C`).
     static func copyAssetsToPasteboard(_ assets: [AssetRecord], apiClient: ImmichAPIClient, appState: AppState) {
         guard !assets.isEmpty else { return }
-        appState.showToast(assets.count == 1 ? "Copying original…" : "Copying \(assets.count) items…")
+        appState.showToast(assets.count == 1 ? "Copying original…" : "Copying \(assets.count) items…", icon: "doc.on.doc")
         Task {
             var tempURLs: [URL] = []
             var firstImage: NSImage?
@@ -33,7 +33,7 @@ enum SharingHelper {
             }
 
             guard !tempURLs.isEmpty else {
-                appState.showToast("Copy failed: could not download media")
+                appState.showToast("Couldn't copy: the media couldn't be downloaded")
                 return
             }
 
@@ -44,14 +44,14 @@ enum SharingHelper {
                 objects.append(firstImage)
             }
             pb.writeObjects(objects)
-            appState.showToast(assets.count == 1 ? "Copied to clipboard" : "Copied \(tempURLs.count) items")
+            appState.showToast(assets.count == 1 ? "Copied to clipboard" : "Copied \(tempURLs.count) items", icon: "doc.on.doc")
         }
     }
 
     /// Downloads original files to temp directory and presents the native macOS `NSSharingServicePicker`.
     static func shareAssets(_ assets: [AssetRecord], anchorView: NSView?, apiClient: ImmichAPIClient, appState: AppState) {
         guard !assets.isEmpty else { return }
-        appState.showToast("Preparing items to share…")
+        appState.showToast("Preparing items to share…", icon: "square.and.arrow.up")
         Task {
             let fm = FileManager.default
             let dir = fm.temporaryDirectory.appendingPathComponent("immac-share-\(UUID().uuidString)", isDirectory: true)
@@ -67,7 +67,7 @@ enum SharingHelper {
                 if let file { items.append(file) }
             }
             guard !items.isEmpty else {
-                appState.showToast("Failed to prepare items for sharing")
+                appState.showToast("Couldn't prepare items for sharing")
                 return
             }
 

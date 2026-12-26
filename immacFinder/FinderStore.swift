@@ -60,6 +60,8 @@ struct FinderStore: Sendable {
         static func year(in id: String) -> String? { id.hasPrefix("year:") ? String(id.dropFirst(5)) : nil }
         static func month(in id: String) -> String? { id.hasPrefix("month:") ? String(id.dropFirst(6)) : nil }
         static func album(in id: String) -> String? { id.hasPrefix("album:") ? String(id.dropFirst(6)) : nil }
+        /// Whether it is one of the year and month folders in Library.
+        static func isDated(_ id: String) -> Bool { year(in: id) != nil || month(in: id) != nil }
         static func file(_ assetId: String, in folder: String) -> String { "\(folder)|\(assetId)" }
     }
 
@@ -129,6 +131,8 @@ struct FinderStore: Sendable {
             try db.execute(sql: "CREATE INDEX entries_on_month ON entries (month) WHERE month IS NOT NULL")
             try db.execute(sql: "CREATE INDEX entries_on_nameKey ON entries (nameKey) WHERE nameKey IS NOT NULL")
         }
+        // Year and month folders take new files
+        migrator.registerMigration("v5") { try Self.touchAll($0) }
         try migrator.migrate(database)
     }
 

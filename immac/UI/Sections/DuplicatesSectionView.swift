@@ -5,22 +5,12 @@ struct DuplicatesSectionView: View {
     @State private var groups: [DuplicateGroupDTO] = []
     @State private var selectedKeepIds: [String: String] = [:]
     @State private var isLoading = false
+    /// Goes up to look for duplicates again.
+    @State private var round = 0
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                HStack {
-                    Text("Duplicates")
-                        .font(.title2.weight(.semibold))
-                    Spacer()
-                    Button {
-                        Task { await loadDuplicates() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .buttonStyle(.bordered)
-                }
-
                 if isLoading {
                     ProgressView().frame(maxWidth: .infinity).padding(.top, 40)
                 } else if groups.isEmpty {
@@ -74,7 +64,20 @@ struct DuplicatesSectionView: View {
             }
             .padding(20)
         }
-        .task {
+        .toolbar {
+            if !appState.isViewerVisible {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { [round = $round] in
+                        round.wrappedValue += 1
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .help("Look for Duplicates Again")
+                }
+                .sharedBackgroundVisibility(.hidden)
+            }
+        }
+        .task(id: [round, appState.duplicatesRevision]) {
             await loadDuplicates()
         }
     }
@@ -98,10 +101,19 @@ struct DuplicatesSectionView: View {
         guard let keepId = selectedKeepIds[group.id] ?? group.assets.first?.id else { return }
         let trashIds = group.assets.map(\.id).filter { $0 != keepId }
         // When the server refuses, the group stays so it can be tried again
-        if !trashIds.isEmpty, await !appState.moveToTrash(ids: trashIds, force: false) { return }
+        if !trashIds.isEmpty, await !appState.moveToTrash(
+            ids: trashIds, message: "Kept 1 item and moved \(trashIds.count) to Trash",
+            alsoUndo: { [appState] in
+                // The group is gone once it was sorted out, so the photos are put together again
+                try? await appState.apiClient.bulkUpdateAssets(
+                    BulkAssetUpdateRequest(ids: group.assets.map(\.id), duplicateId: group.duplicateId)
+                )
+                appState.duplicatesRevision += 1
+            },
+            retry: { await resolve(group: group) }
+        ) { return }
         try? await appState.apiClient.deleteDuplicateGroup(id: group.duplicateId)
         groups.removeAll { $0.id == group.id }
-        appState.showToast("Kept 1 item and trashed \(trashIds.count)")
     }
 }
 

@@ -464,7 +464,8 @@ actor FinderCatalog {
 
     // MARK: Uploading
 
-    /// Uploads a file dropped into the Library or an album, and says where it is now.
+    /// Uploads a file dropped into the Library or an album, and says where it is now. In the Library, that is
+    /// the folder for the day it was taken, whichever year or month it was dropped into.
     /// `name` counts, because macOS hands over the file under another one.
     func upload(_ file: URL, name: String, created: Date, modified: Date, to folder: String, onProgress: @escaping @Sendable (Double) -> Void) async throws -> FinderEntry {
         guard let account else { throw ImmichAPIError.missingCredentials }
@@ -476,8 +477,8 @@ actor FinderCatalog {
         if album != nil, try store.entry(folder)?.content != "add" { throw FinderRefusal.viewOnly }
 
         let checksum = try StreamingUploadBuilder.computeSHA1Base64(fileURL: file)
-        // Only what was deleted here comes back to a month or year, with Undo or Put Back. Library as one list takes both.
-        let holdsDeleted = account.abilities.listsPhotos(in: folder), isReturning = holdsDeleted && folder != Folder.library
+        // What was deleted here comes back with Undo or Put Back
+        let holdsDeleted = account.abilities.listsPhotos(in: folder)
         let id: String
         if let known = try await existing(checksum, name: name) {
             if known.isTrashed {
@@ -486,7 +487,6 @@ actor FinderCatalog {
             }
             id = known.id
         } else {
-            guard !isReturning else { throw FinderRefusal.wrongFolder }
             let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value ?? 0
             let (body, boundary) = try StreamingUploadBuilder.buildMultipartFile(
                 sourceFileURL: file, deviceAssetId: "\(name)-\(size)-\(Int(modified.timeIntervalSince1970))", deviceId: account.deviceId,

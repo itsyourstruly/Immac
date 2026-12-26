@@ -11,9 +11,6 @@ struct MemoriesSectionView: View {
             .filter { !$0.records.isEmpty }
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                Text("Memories")
-                    .font(.title2.weight(.semibold))
-
                 if isLoading {
                     ProgressView().frame(maxWidth: .infinity).padding(.top, 40)
                 } else if shown.isEmpty {
@@ -26,7 +23,7 @@ struct MemoriesSectionView: View {
                                 Text(memoryTitle(memory))
                                     .font(.headline)
                                 Spacer()
-                                Text("\(records.count) item(s)")
+                                Text("\(records.count) item\(records.count == 1 ? "" : "s")")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

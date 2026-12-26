@@ -933,8 +933,18 @@ actor ImmichAPIClient {
 
     // MARK: - People & Faces
 
-    func fetchPeople(withHidden: Bool = false) async throws -> PeopleResponseDTO {
-        try await requestJSON(PeopleResponseDTO.self, path: "people", queryItems: [URLQueryItem(name: "withHidden", value: withHidden ? "true" : "false")])
+    /// Everyone who isn't hidden. The server gives them in pages.
+    func fetchPeople() async throws -> [PersonDTO] {
+        var people: [PersonDTO] = [], seen = Set<String>()
+        for page in 1...200 {
+            let answer = try await requestJSON(PeopleResponseDTO.self, path: "people", queryItems: [
+                URLQueryItem(name: "withHidden", value: "false"), URLQueryItem(name: "page", value: String(page)), URLQueryItem(name: "size", value: "500")
+            ])
+            let new = answer.people.filter { seen.insert($0.id).inserted }
+            people += new
+            if answer.hasNextPage != true || new.isEmpty { break }
+        }
+        return people
     }
 
     func fetchPersonThumbnailData(personId: String) async throws -> Data {
@@ -981,14 +991,14 @@ actor ImmichAPIClient {
         try await requestVoid(path: "tags/\(id)", method: "DELETE")
     }
 
-    func tagAssets(tagId: String, assetIds: [String]) async throws {
+    func tagAssets(tagId: String, assetIds: [String]) async throws -> [AlbumAssetResultDTO] {
         let body = try encoder.encode(BulkAssetIdsRequest(ids: assetIds))
-        try await asOwnChange(to: assetIds) { try await requestVoid(path: "tags/\(tagId)/assets", method: "PUT", body: body) }
+        return try await asOwnChange(to: assetIds) { try await requestJSON([AlbumAssetResultDTO].self, path: "tags/\(tagId)/assets", method: "PUT", body: body) }
     }
 
-    func untagAssets(tagId: String, assetIds: [String]) async throws {
+    func untagAssets(tagId: String, assetIds: [String]) async throws -> [AlbumAssetResultDTO] {
         let body = try encoder.encode(BulkAssetIdsRequest(ids: assetIds))
-        try await asOwnChange(to: assetIds) { try await requestVoid(path: "tags/\(tagId)/assets", method: "DELETE", body: body) }
+        return try await asOwnChange(to: assetIds) { try await requestJSON([AlbumAssetResultDTO].self, path: "tags/\(tagId)/assets", method: "DELETE", body: body) }
     }
 
     func fetchStacks() async throws -> [StackDTO] {

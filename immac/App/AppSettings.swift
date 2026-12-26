@@ -315,6 +315,29 @@ final class AppSettings {
         didSet { defaults.set(try? JSONEncoder().encode(sidebarItems), forKey: Keys.sidebarItems) }
     }
 
+    /// Names the person gave to groups of the sidebar.
+    private var groupTitles: [String: String] {
+        didSet { defaults.set(groupTitles, forKey: Keys.groupTitles) }
+    }
+
+    func title(of group: SidebarGroup) -> String { groupTitles[group.rawValue] ?? group.title }
+
+    /// Without a name, the group gets its own one back.
+    func rename(_ group: SidebarGroup, to name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        groupTitles[group.rawValue] = name.isEmpty || name == group.title ? nil : name
+    }
+
+    /// Whether the scrollbar over photos tells the month it is at.
+    var showDateOnScrollbar: Bool {
+        didSet { defaults.set(showDateOnScrollbar, forKey: Keys.showDateOnScrollbar) }
+    }
+
+    /// Whether the server's storage is shown at the bottom of the sidebar.
+    var showServerStorage: Bool {
+        didSet { defaults.set(showServerStorage, forKey: Keys.showServerStorage) }
+    }
+
     /// The page chosen to open at launch. Use `resolvedDefaultPage`, since this one may have been turned off.
     var defaultPage: SidebarSection {
         didSet { defaults.set(defaultPage.rawValue, forKey: Keys.defaultPage) }
@@ -402,6 +425,9 @@ final class AppSettings {
         static let watchedFolders = "pref.watchedFolders"
         static let checkWatchedFoldersOnStart = "pref.checkWatchedFoldersOnStart"
         static let sidebarItems = "pref.sidebarItems"
+        static let groupTitles = "pref.sidebarGroupTitles"
+        static let showDateOnScrollbar = "pref.showDateOnScrollbar"
+        static let showServerStorage = "pref.showServerStorage"
         static let defaultPage = "pref.defaultPage"
         static let uploadAlbumMode = "pref.uploadAlbumMode"
         static let uploadAlbumId = "pref.uploadAlbumId"
@@ -465,6 +491,9 @@ final class AppSettings {
         }
         self.checkWatchedFoldersOnStart = defaults.object(forKey: Keys.checkWatchedFoldersOnStart) as? Bool ?? true
         self.sidebarItems = SidebarItem.normalized(decoded([SidebarItem].self, Keys.sidebarItems) ?? [])
+        self.groupTitles = defaults.dictionary(forKey: Keys.groupTitles) as? [String: String] ?? [:]
+        self.showDateOnScrollbar = defaults.object(forKey: Keys.showDateOnScrollbar) as? Bool ?? true
+        self.showServerStorage = defaults.object(forKey: Keys.showServerStorage) as? Bool ?? true
         self.defaultPage = defaults.string(forKey: Keys.defaultPage).flatMap(SidebarSection.init) ?? .library
         self.uploadAlbumMode = defaults.string(forKey: Keys.uploadAlbumMode).flatMap(UploadAlbumMode.init) ?? .off
         self.uploadAlbumId = defaults.string(forKey: Keys.uploadAlbumId)

@@ -9,115 +9,115 @@ struct PeopleSectionView: View {
     @State private var isMerging = false
     @State private var mergeSelection: Set<String> = []
     @State private var isLoading = false
+    @State private var isRenaming = false
+    @State private var isChoosingName = false
+    @State private var scrollY: CGFloat = 0
+    @State private var totalHeight: CGFloat = 1
+    @State private var viewportHeight: CGFloat = 1
+    @State private var isScrolling = false
+    @State private var monthMarkers: [LayoutMonthMarker] = []
 
     private let columns = [GridItem(.adaptive(minimum: 110, maximum: 140), spacing: 18)]
 
     init(appState: AppState) {
         self.appState = appState
-        _selectedPerson = State(initialValue: appState.remembered(\.person) ?? nil)
-        _renameText = State(initialValue: appState.remembered(\.personName) ?? "")
+        _selectedPerson = State(initialValue: appState.remembered(\.person))
+        _isLoading = State(initialValue: appState.remembered(\.person) != nil)
+        _renameText = State(initialValue: appState.remembered(\.personName))
+    }
+
+    /// The search field filters the people by name.
+    private var shownPeople: [PersonDTO] {
+        let name = appState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard appState.isSearchActive, !name.isEmpty else { return appState.people }
+        return appState.people.filter { $0.name.localizedStandardContains(name) }
     }
 
     var body: some View {
         Group {
             if let person = selectedPerson {
-                VStack(spacing: 0) {
-                    HStack(spacing: 12) {
-                        Button {
-                            selectedPerson = nil
-                            loadedAssets = []
-                        } label: {
-                            Label("People", systemImage: "chevron.left")
-                        }
-                        .buttonStyle(.bordered)
-
-                        PersonThumbnailCircle(personId: person.id, imageCache: appState.imageCache, size: 36)
-
-                        TextField("Name this person", text: $renameText)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(maxWidth: 240)
-                            .onSubmit {
-                                Task { await renamePerson(person) }
-                            }
-
-                        Button("Save Name") {
-                            Task { await renamePerson(person) }
-                        }
-                        .buttonStyle(.bordered)
-                        Spacer()
-                    }
-                    .padding(14)
-                    Divider()
-
+                Group {
                     if isLoading {
                         ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if personAssets.isEmpty {
                         EmptyPageView("No Photos")
                     } else {
-                        PhotoGridCollectionView(
-                            assets: personAssets,
-                            groupByMonth: appState.settings.groupByMonth,
-                            targetRowHeight: CGFloat(appState.settings.gridRowHeight),
-                            matchAspect: appState.settings.matchAspectRatio,
-                            targetColumns: appState.settings.gridColumns,
-                            stackCounts: [:],
-                            expandedStackIds: [],
-                            imageCache: appState.imageCache,
-                            apiClient: appState.apiClient,
-                            bridge: appState.gridBridge,
-                            selectedAssetIds: $appState.selectedAssetIds,
-                            isTrashMode: false,
-                            onOpenAsset: { asset, rect in
-                                appState.openViewer(assets: personAssets, selectedAssetId: asset.id, sourceRect: rect)
-                            },
-                            onToggleStack: { _ in },
-                            onToggleFavorite: { assets in Task { await appState.toggleFavorite(assets) } },
-                            onDeleteOrTrash: { ids in Task { await appState.moveToTrash(ids: ids) } },
-                            onRestore: { _ in },
-                            onCopyAssets: { SharingHelper.copyAssetsToPasteboard($0, apiClient: appState.apiClient, appState: appState) },
-                            onShareAssets: { assets, anchor in SharingHelper.shareAssets(assets, anchorView: anchor, apiClient: appState.apiClient, appState: appState) },
-                            onDownloadOriginal: { asset in Task { await appState.downloadOriginalWithSavePanel(asset: asset) } },
-                            onAddToAlbum: { appState.pickAlbums(for: $0) },
-                            onTagAssets: { appState.pickTags(for: $0) },
-                            onScrollChanged: { _, _, _, _ in },
-                            onLayoutUpdated: { _ in },
-                            onMoveTo: appState.moveHandler
-                        )
+                        ZStack {
+                            PhotoGridCollectionView(
+                                assets: personAssets,
+                                groupByMonth: appState.settings.groupByMonth,
+                                targetRowHeight: CGFloat(appState.settings.gridRowHeight),
+                                matchAspect: appState.settings.matchAspectRatio,
+                                targetColumns: appState.settings.gridColumns,
+                                stackCounts: [:],
+                                expandedStackIds: [],
+                                imageCache: appState.imageCache,
+                                apiClient: appState.apiClient,
+                                bridge: appState.gridBridge,
+                                selectedAssetIds: $appState.selectedAssetIds,
+                                isTrashMode: false,
+                                onOpenAsset: { asset, rect in
+                                    appState.openViewer(assets: personAssets, selectedAssetId: asset.id, sourceRect: rect)
+                                },
+                                onToggleStack: { _ in },
+                                onToggleFavorite: { assets in Task { await appState.toggleFavorite(assets) } },
+                                onDeleteOrTrash: { ids in Task { await appState.moveToTrash(ids: ids) } },
+                                onRestore: { _ in },
+                                onCopyAssets: { SharingHelper.copyAssetsToPasteboard($0, apiClient: appState.apiClient, appState: appState) },
+                                onShareAssets: { assets, anchor in SharingHelper.shareAssets(assets, anchorView: anchor, apiClient: appState.apiClient, appState: appState) },
+                                onDownloadOriginal: { asset in Task { await appState.downloadOriginalWithSavePanel(asset: asset) } },
+                                onAddToAlbum: { appState.pickAlbums(for: $0) },
+                                onTagAssets: { appState.pickTags(for: $0) },
+                                onScrollChanged: { y, total, vp, scrolling in
+                                    scrollY = y; totalHeight = total; viewportHeight = vp; isScrolling = scrolling
+                                },
+                                onLayoutUpdated: { monthMarkers = $0.monthMarkers; totalHeight = $0.totalHeight },
+                                onMoveTo: appState.moveHandler
+                            )
+                            DateScrollbarOverlay(
+                                monthMarkers: monthMarkers,
+                                totalHeight: totalHeight,
+                                viewportHeight: viewportHeight,
+                                currentScrollY: $scrollY,
+                                isScrolling: isScrolling,
+                                onJumpToY: { appState.gridBridge.jumpToY($0) }
+                            )
+                        }
                     }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .selectionBar(appState, assets: personAssets)
+                .pageBack(to: "People", in: appState) { [selectedPerson = $selectedPerson] in selectedPerson.wrappedValue = nil }
+                .toolbar {
+                    if !appState.isViewerVisible {
+                        ToolbarItem(placement: .principal) {
+                            Button { [name = $renameText, isRenaming = $isRenaming] in
+                                name.wrappedValue = person.name
+                                isRenaming.wrappedValue = true
+                            } label: {
+                                PageName(name: person.name.isEmpty ? "Unnamed" : person.name)
+                                    .foregroundStyle(person.name.isEmpty ? .secondary : .primary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Rename")
+                        }
+                        .sharedBackgroundVisibility(.hidden)
+                    }
+                }
+                .alert("Name This Person", isPresented: $isRenaming) {
+                    TextField("Name", text: $renameText)
+                    Button("Save") { Task { await renamePerson(person) } }
+                    Button("Cancel", role: .cancel) { renameText = person.name }
                 }
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        HStack {
-                            Text("People")
-                                .font(.title2.weight(.semibold))
-                            Spacer()
-                            if isMerging {
-                                Button("Merge \(mergeSelection.count)") {
-                                    Task { await performMerge() }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(mergeSelection.count < 2)
-                                Button("Cancel") {
-                                    isMerging = false
-                                    mergeSelection.removeAll()
-                                }
-                                .buttonStyle(.bordered)
-                            } else {
-                                Button("Merge Faces") {
-                                    isMerging = true
-                                }
-                                .buttonStyle(.bordered)
-                                .disabled(appState.people.count < 2)
-                            }
-                        }
-
-                        if appState.people.isEmpty {
-                            EmptyPageView("No People")
+                        if shownPeople.isEmpty {
+                            EmptyPageView(appState.people.isEmpty ? "No People" : "No Results")
                                 .padding(.top, 60)
                         } else {
                             LazyVGrid(columns: columns, spacing: 20) {
-                                ForEach(appState.people) { person in
+                                ForEach(shownPeople) { person in
                                     VStack(spacing: 8) {
                                         ZStack(alignment: .topTrailing) {
                                             PersonThumbnailCircle(personId: person.id, imageCache: appState.imageCache, size: 96)
@@ -155,10 +155,53 @@ struct PeopleSectionView: View {
                     }
                     .padding(20)
                 }
+                .toolbar {
+                    if !appState.isViewerVisible {
+                        if isMerging {
+                            ToolbarItem(placement: .primaryAction) {
+                                Button { stopMerging() } label: {
+                                    Image(systemName: "xmark")
+                                }
+                                .help("Cancel")
+                            }
+                            .sharedBackgroundVisibility(.hidden)
+
+                            ToolbarItem(placement: .primaryAction) {
+                                Button { isChoosingName = true } label: {
+                                    Image(systemName: "checkmark")
+                                }
+                                .help(mergeSelection.count < 2 ? "Pick two or more people" : "Merge \(mergeSelection.count) People")
+                                .disabled(mergeSelection.count < 2)
+                            }
+                            .sharedBackgroundVisibility(.hidden)
+                        } else {
+                            ToolbarItem(placement: .primaryAction) {
+                                Button { isMerging = true } label: {
+                                    Image(systemName: "arrow.trianglehead.merge")
+                                }
+                                .help("Merge People")
+                                .disabled(appState.people.count < 2)
+                            }
+                            .sharedBackgroundVisibility(.hidden)
+                        }
+                    }
+                }
+                .sheet(isPresented: $isChoosingName) {
+                    MergePeopleSheet(
+                        people: appState.people.filter { mergeSelection.contains($0.id) },
+                        imageCache: appState.imageCache,
+                        onMerge: { await merge(into: $0) },
+                        onCancel: { isChoosingName = false }
+                    )
+                }
             }
         }
         .onChange(of: selectedPerson, initial: true) { appState.pageMemory.person = selectedPerson }
         .onChange(of: renameText, initial: true) { appState.pageMemory.personName = renameText }
+        .onChange(of: selectedPerson?.id) {
+            appState.selectedAssetIds.removeAll()
+            loadedAssets = []
+        }
         .task(id: selectedPerson?.id) {
             guard let id = selectedPerson?.id else { return }
             await appState.loadAndFollow { changes in
@@ -195,7 +238,7 @@ struct PeopleSectionView: View {
         } catch {
             if !Task.isCancelled {
                 isLoading = false
-                if !isQuiet { appState.showToast("Couldn't load photos: \(error.localizedDescription)") }
+                if !isQuiet { appState.showToast("Couldn't load photos: \(error.localizedDescription)", waits: true) }
             }
             throw error
         }
@@ -203,30 +246,103 @@ struct PeopleSectionView: View {
 
     private func renamePerson(_ person: PersonDTO) async {
         do {
-            let updated = try await appState.apiClient.updatePerson(id: person.id, update: PersonUpdateRequest(name: renameText))
-            selectedPerson = updated
-            if let idx = appState.people.firstIndex(where: { $0.id == person.id }) {
-                appState.people[idx] = updated
-            }
-            appState.showToast("Updated name")
+            selectedPerson = try await appState.rename(person, to: renameText)
         } catch {
-            appState.showToast("Rename failed: \(error.localizedDescription)")
+            appState.showToast("Couldn't rename: \(error.localizedDescription)", actions: [.tryAgain { await renamePerson(person) }])
         }
     }
 
-    private func performMerge() async {
-        let ids = Array(mergeSelection)
-        guard ids.count >= 2 else { return }
-        let target = ids[0]
-        let sources = Array(ids.dropFirst())
+    private func stopMerging() {
+        isMerging = false
+        mergeSelection.removeAll()
+    }
+
+    /// The others become part of `target`, which keeps its name and photo.
+    private func merge(into target: String) async {
+        let sources = mergeSelection.filter { $0 != target }
         do {
-            try await appState.apiClient.mergePeople(targetId: target, sourceIds: sources)
+            try await appState.apiClient.mergePeople(targetId: target, sourceIds: Array(sources))
+            isChoosingName = false
+            stopMerging()
+            appState.lastUndo = nil
+            appState.showToast("Merged \(sources.count + 1) people", icon: "person.2")
             await appState.loadList(.people)
-            isMerging = false
-            mergeSelection.removeAll()
-            appState.showToast("Merged \(ids.count) people")
         } catch {
-            appState.showToast("Merge failed: \(error.localizedDescription)")
+            isChoosingName = false
+            appState.showToast("Couldn't merge: \(error.localizedDescription)")
         }
+    }
+}
+
+/// Asks whose name and photo to keep when people are merged.
+private struct MergePeopleSheet: View {
+    let people: [PersonDTO]
+    let imageCache: ImageCacheManager
+    let onMerge: (String) async -> Void
+    let onCancel: () -> Void
+
+    @State private var chosenId: String?
+    @State private var isBusy = false
+
+    /// Someone with a name, until another one is picked.
+    private var keptId: String? { chosenId ?? (people.first { !$0.name.isEmpty } ?? people.first)?.id }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Merge \(people.count) People")
+                .font(.headline)
+            Text("Select the name and photo to keep. This can't be undone.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 14)], spacing: 14) {
+                    ForEach(people) { person in
+                        Button { chosenId = person.id } label: {
+                            VStack(spacing: 8) {
+                                PersonThumbnailCircle(personId: person.id, imageCache: imageCache, size: 84)
+                                    .overlay {
+                                        if keptId == person.id { Circle().stroke(Color.accentColor, lineWidth: 3) }
+                                    }
+                                    .overlay(alignment: .topTrailing) {
+                                        if keptId == person.id {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundStyle(Color.accentColor)
+                                                .background(Circle().fill(.white))
+                                        }
+                                    }
+                                Text(person.name.isEmpty ? "Unnamed" : person.name)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(person.name.isEmpty ? .secondary : .primary)
+                                    .lineLimit(1)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(keptId == person.id ? .isSelected : [])
+                    }
+                }
+                .padding(4)
+            }
+            .frame(height: people.count > 3 ? 260 : 130)
+
+            HStack {
+                Spacer()
+                Button("Cancel", action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+                Button("Merge") {
+                    guard let keptId else { return }
+                    isBusy = true
+                    Task {
+                        await onMerge(keptId)
+                        isBusy = false
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(isBusy)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
     }
 }

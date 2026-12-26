@@ -18,6 +18,7 @@ struct AssetInfoInspectorView: View {
     @State private var isSaving: Bool = false
     @State private var isLoading: Bool = true
     @State private var saveMessage: String?
+    @State private var isEditingLocation = false
 
     var body: some View {
         ScrollView {
@@ -94,25 +95,43 @@ struct AssetInfoInspectorView: View {
                         }
                     }
 
-                    HStack(spacing: 8) {
-                        TextField("Lat", text: $latitudeText)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption.monospacedDigit())
-                        TextField("Lon", text: $longitudeText)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption.monospacedDigit())
+                    HStack {
+                        Text("Location")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(locationTitle ?? (latitudeText.isEmpty ? "None" : "Unnamed Place"))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if appState.capabilities.canUpdate {
+                            Button { isEditingLocation.toggle() } label: {
+                                Image(systemName: "pencil")
+                                    .foregroundStyle(isEditingLocation ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                            }
+                            .buttonStyle(.plain)
+                            .help("Edit Location")
+                        }
+                    }
+                    .font(.caption)
+
+                    if isEditingLocation {
+                        HStack(spacing: 8) {
+                            coordinateField("Latitude", $latitudeText)
+                            coordinateField("Longitude", $longitudeText)
+                        }
                     }
 
-                    if appState.capabilities.canUpdate {
+                    if appState.capabilities.canUpdate, hasChanges || isSaving || saveMessage != nil {
                         HStack {
-                            Button(isSaving ? "Saving…" : "Save Changes") {
-                                Task { await saveChanges() }
+                            if hasChanges || isSaving {
+                                Button(isSaving ? "Saving…" : "Save Changes") {
+                                    Task { await saveChanges() }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(isSaving)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(isSaving)
 
-                            if let saveMessage {
+                            if let saveMessage, !(hasChanges && saveMessage == "Saved") {
                                 Text(saveMessage)
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
@@ -127,9 +146,6 @@ struct AssetInfoInspectorView: View {
                     Divider()
                     let coord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(locationTitle ?? "Location")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
                         Map(initialPosition: .region(MKCoordinateRegion(
                             center: coord,
                             span: MKCoordinateSpan(latitudeDelta: 0.04, longitudeDelta: 0.04)
@@ -188,7 +204,7 @@ struct AssetInfoInspectorView: View {
                                             imageCache: appState.imageCache,
                                             size: 40
                                         )
-                                        Text(person.name.isEmpty ? "Unknown" : person.name)
+                                        Text(person.name.isEmpty ? "Unnamed" : person.name)
                                             .font(.caption2)
                                             .lineLimit(1)
                                     }
@@ -263,7 +279,7 @@ struct AssetInfoInspectorView: View {
         }
     }
 
-    private struct EditableFields {
+    private struct EditableFields: Equatable {
         var description: String
         var latitudeText: String
         var longitudeText: String
@@ -281,9 +297,23 @@ struct AssetInfoInspectorView: View {
         )
     }
 
+    private var hasChanges: Bool { savedFields.map { $0 != currentFields } ?? false }
+
+    private func coordinateField(_ title: String, _ text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            TextField(title, text: text, prompt: Text(""))
+                .textFieldStyle(.roundedBorder)
+                .font(.caption.monospacedDigit())
+        }
+    }
+
     /// What the library already has, until the server's answer adds the rest.
     private func showKnownDetails() {
         isLoading = true
+        isEditingLocation = false
         saveMessage = nil
         detailedDTO = nil
         people = []
@@ -340,6 +370,8 @@ struct AssetInfoInspectorView: View {
         defer { isSaving = false }
 
         let edited = currentFields
+        // Another photo may be open by the time this one is saved
+        let before = detailedDTO.flatMap { $0.id == asset.id ? $0 : nil }
         var update = AssetUpdateRequest()
         if edited.description != savedFields?.description { update.description = edited.description }
         if edited.captureDate != savedFields?.captureDate {
@@ -357,13 +389,15 @@ struct AssetInfoInspectorView: View {
         if edited.rating != savedFields?.rating { update.rating = edited.rating }
         do {
             let updated = try await appState.apiClient.updateAsset(id: asset.id, update: update)
+            appState.offerUndo(of: update, before: before)
             detailedDTO = updated
             savedFields = edited
             appState.updateAssetRecordLocally(AssetRecord(from: updated))
             saveMessage = "Saved"
+            isEditingLocation = false
         } catch {
             saveMessage = "Error"
-            appState.showToast("Failed to save metadata: \(error.localizedDescription)")
+            appState.showToast("Couldn't save the changes: \(error.localizedDescription)")
         }
     }
 }

@@ -324,7 +324,7 @@ private struct BackgroundMenuBarSettingsTab: View {
                     )
                 )
                 finderStatus
-                Text("Adds your Immich library to Finder's sidebar, under Locations. Files download when you open them. Drop photos or videos into Library or an album to upload them. It also works while immac is closed.")
+                Text("Adds your Immich library to Finder's sidebar, under Locations. Files download when you open them. Drop photos or videos into Library, a year or month folder, or an album to upload them. Immich sorts by the date a photo was taken, so it may move to another year or month folder. It also works while immac is closed.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if appState.settings.showInFinder {
@@ -619,13 +619,19 @@ private struct FolderSettingsTab: View {
 private struct AppearanceSettingsTab: View {
     @Bindable var appState: AppState
 
+    /// The group whose name is being changed.
+    @State private var renamedGroup: SidebarGroup?
+    @State private var groupName = ""
+    @FocusState private var isNaming: Bool
+
     private var settings: AppSettings { appState.settings }
 
     var body: some View {
+        @Bindable var settings = appState.settings
         VStack(alignment: .leading, spacing: 10) {
             Text("Sidebar")
                 .font(.headline)
-            Text("Drag to reorder. Pages below Explore or Utilities are grouped under that heading.")
+            Text("Drag to reorder. Pages below \(settings.title(of: .explore)) or \(settings.title(of: .utilities)) are grouped under that heading. Double-click a heading to rename it.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -654,6 +660,9 @@ private struct AppearanceSettingsTab: View {
             Text("The page immac opens to.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+
+            Toggle("Show Date on Scrollbar", isOn: $settings.showDateOnScrollbar)
+            Toggle("Show Server Storage", isOn: $settings.showServerStorage)
         }
         .padding(16)
     }
@@ -679,14 +688,40 @@ private struct AppearanceSettingsTab: View {
                 .controlSize(.mini)
                 // The sidebar always needs at least one page
                 .disabled(item.isEnabled && settings.enabledPages.filter(appState.isAvailable).count == 1)
-            } else {
-                Text(item.group?.title ?? "")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+            } else if let group = item.group {
+                if renamedGroup == group {
+                    TextField(group.title, text: $groupName)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: 200)
+                        .focused($isNaming)
+                        .onAppear { isNaming = true }
+                        .onSubmit { finishRenaming() }
+                        .onExitCommand { renamedGroup = nil }
+                        .onChange(of: isNaming) { _, isFocused in
+                            if !isFocused { finishRenaming() }
+                        }
+                } else {
+                    Text(settings.title(of: group))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
+                            groupName = settings.title(of: group)
+                            renamedGroup = group
+                        }
+                        .help("Double-click to rename")
+                }
                 Spacer()
             }
         }
         .padding(.vertical, 2)
+    }
+
+    private func finishRenaming() {
+        guard let group = renamedGroup else { return }
+        settings.rename(group, to: groupName)
+        renamedGroup = nil
     }
 
     /// Without the pages this sign-in can't open.
@@ -752,7 +787,7 @@ private struct StorageCacheSettingsTab: View {
                 Task {
                     await appState.imageCache.clearAllCaches()
                     diskUsageBytes = await appState.imageCache.diskUsageBytes()
-                    appState.showToast("Cleared image cache")
+                    appState.showToast("Cleared image cache", icon: "checkmark.circle.fill")
                 }
             }
         }
@@ -775,6 +810,14 @@ private struct AccountSettingsTab: View {
                 }
                 LabeledContent("Account") {
                     Text(appState.currentUser?.email ?? creds.userEmail ?? "—")
+                }
+                LabeledContent("Connection") {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(appState.connectionMode.color)
+                            .frame(width: 8, height: 8)
+                        Text(appState.connectionMode.label)
+                    }
                 }
                 LabeledContent("Auth Mode") {
                     Text(creds.authMode.displayName)

@@ -7,20 +7,21 @@ struct TagsSectionView: View {
     private var tagAssets: [AssetRecord] { appState.current(loadedAssets) }
     @State private var newTagName = ""
     @State private var isLoading = false
+    @State private var scrollY: CGFloat = 0
+    @State private var totalHeight: CGFloat = 1
+    @State private var viewportHeight: CGFloat = 1
+    @State private var isScrolling = false
+    @State private var monthMarkers: [LayoutMonthMarker] = []
 
     init(appState: AppState) {
         self.appState = appState
-        _selectedTag = State(initialValue: appState.remembered(\.tag) ?? nil)
+        _selectedTag = State(initialValue: appState.remembered(\.tag))
+        _isLoading = State(initialValue: appState.remembered(\.tag) != nil)
     }
 
     var body: some View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Tags")
-                    .font(.headline)
-                    .padding(.horizontal, 14)
-                    .padding(.top, 14)
-
                 HStack {
                     TextField("New tag…", text: $newTagName)
                         .textFieldStyle(.roundedBorder)
@@ -34,6 +35,7 @@ struct TagsSectionView: View {
                     .disabled(newTagName.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
                 .padding(.horizontal, 14)
+                .padding(.top, 14)
 
                 List(appState.tags, selection: $selectedTag) { tag in
                     Label(tag.value, systemImage: "tag")
@@ -52,41 +54,54 @@ struct TagsSectionView: View {
                     } else if tagAssets.isEmpty {
                         EmptyPageView("No Photos")
                     } else {
-                        PhotoGridCollectionView(
-                            assets: tagAssets,
-                            groupByMonth: appState.settings.groupByMonth,
-                            targetRowHeight: CGFloat(appState.settings.gridRowHeight),
-                            matchAspect: appState.settings.matchAspectRatio,
-                            targetColumns: appState.settings.gridColumns,
-                            stackCounts: [:],
-                            expandedStackIds: [],
-                            imageCache: appState.imageCache,
-                            apiClient: appState.apiClient,
-                            bridge: appState.gridBridge,
-                            selectedAssetIds: $appState.selectedAssetIds,
-                            isTrashMode: false,
-                            onOpenAsset: { asset, rect in
-                                appState.openViewer(assets: tagAssets, selectedAssetId: asset.id, sourceRect: rect)
-                            },
-                            onToggleStack: { _ in },
-                            onToggleFavorite: { assets in Task { await appState.toggleFavorite(assets) } },
-                            onDeleteOrTrash: { ids in Task { await appState.moveToTrash(ids: ids) } },
-                            onRestore: { _ in },
-                            onCopyAssets: { SharingHelper.copyAssetsToPasteboard($0, apiClient: appState.apiClient, appState: appState) },
-                            onShareAssets: { assets, anchor in SharingHelper.shareAssets(assets, anchorView: anchor, apiClient: appState.apiClient, appState: appState) },
-                            onDownloadOriginal: { asset in Task { await appState.downloadOriginalWithSavePanel(asset: asset) } },
-                            onAddToAlbum: { appState.pickAlbums(for: $0) },
-                            onTagAssets: { appState.pickTags(for: $0) },
-                            onScrollChanged: { _, _, _, _ in },
-                            onLayoutUpdated: { _ in },
-                            onMoveTo: appState.moveHandler
-                        )
+                        ZStack {
+                            PhotoGridCollectionView(
+                                assets: tagAssets,
+                                groupByMonth: appState.settings.groupByMonth,
+                                targetRowHeight: CGFloat(appState.settings.gridRowHeight),
+                                matchAspect: appState.settings.matchAspectRatio,
+                                targetColumns: appState.settings.gridColumns,
+                                stackCounts: [:],
+                                expandedStackIds: [],
+                                imageCache: appState.imageCache,
+                                apiClient: appState.apiClient,
+                                bridge: appState.gridBridge,
+                                selectedAssetIds: $appState.selectedAssetIds,
+                                isTrashMode: false,
+                                onOpenAsset: { asset, rect in
+                                    appState.openViewer(assets: tagAssets, selectedAssetId: asset.id, sourceRect: rect)
+                                },
+                                onToggleStack: { _ in },
+                                onToggleFavorite: { assets in Task { await appState.toggleFavorite(assets) } },
+                                onDeleteOrTrash: { ids in Task { await appState.moveToTrash(ids: ids) } },
+                                onRestore: { _ in },
+                                onCopyAssets: { SharingHelper.copyAssetsToPasteboard($0, apiClient: appState.apiClient, appState: appState) },
+                                onShareAssets: { assets, anchor in SharingHelper.shareAssets(assets, anchorView: anchor, apiClient: appState.apiClient, appState: appState) },
+                                onDownloadOriginal: { asset in Task { await appState.downloadOriginalWithSavePanel(asset: asset) } },
+                                onAddToAlbum: { appState.pickAlbums(for: $0) },
+                                onTagAssets: { appState.pickTags(for: $0) },
+                                onScrollChanged: { y, total, vp, scrolling in
+                                    scrollY = y; totalHeight = total; viewportHeight = vp; isScrolling = scrolling
+                                },
+                                onLayoutUpdated: { monthMarkers = $0.monthMarkers; totalHeight = $0.totalHeight },
+                                onMoveTo: appState.moveHandler
+                            )
+                            DateScrollbarOverlay(
+                                monthMarkers: monthMarkers,
+                                totalHeight: totalHeight,
+                                viewportHeight: viewportHeight,
+                                currentScrollY: $scrollY,
+                                isScrolling: isScrolling,
+                                onJumpToY: { appState.gridBridge.jumpToY($0) }
+                            )
+                        }
                     }
                 } else {
                     EmptyPageView("Select a Tag")
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .selectionBar(appState, assets: tagAssets)
         }
         .onChange(of: selectedTag, initial: true) { appState.pageMemory.tag = selectedTag }
         .task(id: selectedTag?.id) {
@@ -116,6 +131,7 @@ struct TagsSectionView: View {
             }
         }
         .onChange(of: selectedTag?.id) { _, newTag in
+            appState.selectedAssetIds.removeAll()
             if newTag != nil { isLoading = true }
         }
     }
@@ -123,10 +139,13 @@ struct TagsSectionView: View {
     private func createTag() async {
         let name = newTagName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
-        if let created = try? await appState.apiClient.createTag(CreateTagRequest(name: name)) {
+        do {
+            let created = try await appState.apiClient.createTag(CreateTagRequest(name: name))
             appState.tags.append(created)
             newTagName = ""
-            appState.showToast("Created tag \"\(created.value)\"")
+            appState.showToast("Created the tag \(AppState.quoted(created.value))", icon: "tag")
+        } catch {
+            appState.showToast("Couldn't create the tag \(AppState.quoted(name)): \(error.localizedDescription)")
         }
     }
 
@@ -140,7 +159,7 @@ struct TagsSectionView: View {
         } catch {
             if !Task.isCancelled {
                 isLoading = false
-                if !isQuiet { appState.showToast("Couldn't load photos: \(error.localizedDescription)") }
+                if !isQuiet { appState.showToast("Couldn't load photos: \(error.localizedDescription)", waits: true) }
             }
             throw error
         }

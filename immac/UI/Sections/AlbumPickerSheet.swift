@@ -6,10 +6,6 @@ struct AlbumPickerSheet: View {
     let assetIds: [String]
     @Environment(\.dismiss) private var dismiss
 
-    private struct DeletionFailed: LocalizedError {
-        let errorDescription: String?
-    }
-
     var body: some View {
         ChecklistSheet(
             title: "Add to Album", kind: "Album",
@@ -33,7 +29,7 @@ struct AlbumPickerSheet: View {
                 appState: appState, isPresented: isPresented, album: album,
                 offersContents: appState.capabilities.canDelete && (album?.assetCount ?? 0) > 0
             ) { album, contents in
-                perform { try await delete(album, movingToTrash: contents) }
+                perform { delete(album, movingToTrash: contents) }
             }
         }
     }
@@ -43,12 +39,9 @@ struct AlbumPickerSheet: View {
         return ChecklistRow(id: album.id, name: album.albumName, canChange: role != "viewer", canDelete: role == "owner")
     }
 
-    private func delete(_ album: AlbumDTO, movingToTrash contents: [String]) async throws {
-        guard await appState.deleteAlbum(id: album.id, movingToTrash: contents) else {
-            throw DeletionFailed(errorDescription: appState.statusToast ?? "Immich refused.")
-        }
-        appState.albums.removeAll { $0.id == album.id }
-        // The picked items may have gone to the trash with it
+    private func delete(_ album: AlbumDTO, movingToTrash contents: [String]) {
+        appState.deleteAlbum(album, movingToTrash: contents)
+        // The picked items go to the trash with it
         if !Set(contents).isDisjoint(with: assetIds) { dismiss() }
     }
 }

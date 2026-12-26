@@ -33,6 +33,12 @@ struct immacApp: App {
             SettingsWindowView(appState: appState)
         }
         .commands {
+            CommandGroup(after: .undoRedo) {
+                if let step = appState.lastUndo {
+                    Button("Undo \(step.title)") { appState.undoLastChange() }
+                        .disabled(appState.photoEditor != nil || appState.albumPicker != nil || appState.tagPicker != nil)
+                }
+            }
             CommandMenu("View") {
                 Toggle(
                     "Show Months",

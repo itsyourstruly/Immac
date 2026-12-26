@@ -918,7 +918,20 @@ struct HeroMediaViewerOverlay: View {
                 // Typing on the photo, or changing something drawn on it
                 let isInCanvas = editor.isMarkingUp && editor.markupCanvas?.hasFocus == true
                 if event.keyCode == 53 {
-                    if isInCanvas { event.window?.makeFirstResponder(nil) } else { appState.cancelPhotoEdit() }
+                    if isInCanvas {
+                        event.window?.makeFirstResponder(nil)
+                    } else if appState.showInspector {
+                        appState.togglePhotoEditor()
+                    } else {
+                        appState.cancelPhotoEdit()
+                    }
+                    return nil
+                }
+                // The date in the info panel is changed with the keyboard too
+                if appState.showInspector, let panel = appState.gridBridge.sidePanelView,
+                   (event.window?.firstResponder as? NSView)?.isDescendant(of: panel) == true { return event }
+                if chars == "i", !flags.contains(.command), !isInCanvas {
+                    withAnimation(.spring(duration: 0.25, bounce: 0.0)) { appState.showInspector.toggle() }
                     return nil
                 }
                 if flags.contains(.command), chars == "z" {
@@ -970,7 +983,7 @@ struct HeroMediaViewerOverlay: View {
                 if flags.contains(.command) {
                     if chars == "c" {
                         if liveTextController.copySelectedTextIfAny() {
-                            appState.showToast("Copied text")
+                            appState.showToast("Copied text", icon: "doc.on.doc")
                             return nil
                         }
                         if let asset = appState.currentViewerAsset {

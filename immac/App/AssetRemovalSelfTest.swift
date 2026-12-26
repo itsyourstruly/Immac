@@ -8,7 +8,7 @@ import SwiftUI
 @MainActor
 enum AssetRemovalSelfTest {
     /// Independent of each other, so they can run at the same time in separate processes.
-    enum Part: String, CaseIterable { case removal, sync, stacks, library, window, requests, updates, albums }
+    enum Part: String, CaseIterable { case removal, sync, stacks, library, window, requests, updates, albums, undo }
 
     static func run(_ part: Part, check: (Bool, String) -> Void) async {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("immac-selftest-\(UUID().uuidString)", isDirectory: true)
@@ -38,17 +38,18 @@ enum AssetRemovalSelfTest {
         if part == .requests { return await checkRequests(app, ids, check) }
         if part == .updates { return await checkUpdates(app, album, ids, in: folder, check) }
         if part == .albums { return await checkAlbums(app, album, ids, check) }
+        if part == .undo { return await checkUndo(app, album, ids, check) }
 
         let albumPage = Page(AlbumDetailView(appState: app, album: album, backTitle: "Albums", onBack: {}, onChanged: {}))
         await wait { albumPage.shownCount == 100 }
         if part == .sync {
             await checkSync(app, albumPage, ids, check)
         } else {
-            await checkRemoval(app, albumPage, ids, check)
+            await checkRemoval(app, album, albumPage, ids, check)
         }
     }
 
-    private static func checkRemoval(_ app: AppState, _ albumPage: Page, _ ids: [String], _ check: (Bool, String) -> Void) async {
+    private static func checkRemoval(_ app: AppState, _ album: AlbumDTO, _ albumPage: Page, _ ids: [String], _ check: (Bool, String) -> Void) async {
         let albumList = Page(AlbumsSectionView(appState: app))
         await wait { app.albums.first?.assetCount == 100 }
         check(albumPage.shownCount == 100 && app.albums.first?.assetCount == 100, "An album page shows the album's photos (\(albumPage.shownCount))")
@@ -85,7 +86,7 @@ enum AssetRemovalSelfTest {
         _ = await refusal.value
         check(
             lowest == 98 && albumPage.shownCount == 98 && wasDimmed && !albumPage.isDimmed(ids[2]) && app.selectedAssetIds.count == 2
-                && app.statusToast?.hasPrefix("Delete failed") == true,
+                && app.statusToast?.hasPrefix("Couldn't delete") == true,
             "Nothing moves when the server refuses, and the dimming ends"
         )
         await app.moveAssets(ids: [ids[2]], to: .archive)
@@ -191,22 +192,31 @@ enum AssetRemovalSelfTest {
                 && !mine.contains(ids[20]) && !mine.contains(ids[7]),
             "Deleting an album with its contents takes only your own items (\(mine.count), \(contents?.othersCount ?? -1) of others)"
         )
-        let refusedAlbum = await app.deleteAlbum(id: "album", movingToTrash: mine)
+        /// As when the pill's time is up. Returns whether the album is gone.
+        func delete(_ contents: [String] = []) async -> Bool {
+            app.deleteAlbum(album, movingToTrash: contents)
+            app.endPill()
+            await wait { app.pill != nil }
+            return app.hiddenIds.contains("album")
+        }
+        let refusedAlbum = await delete(mine)
         check(
             !refusedAlbum && StandInServer.state.withLock { $0.deletions } == ["/api/assets"] && !StandInServer.photo(ids[30]).isTrashed
-                && app.statusToast?.hasPrefix("The album was kept") == true,
+                && app.statusToast?.contains("was kept") == true,
             "The album is kept when its items can't be moved to the trash (\(app.statusToast ?? "-"))"
         )
         StandInServer.state.withLock { $0.refuses = false; $0.deletions = [] }
-        let deletedAlbum = await app.deleteAlbum(id: "album", movingToTrash: mine)
+        let deletedAlbum = await delete(mine)
         check(
             deletedAlbum && StandInServer.state.withLock { $0.deletions } == ["/api/assets", "/api/albums/album"]
                 && StandInServer.photo(ids[30]).isTrashed && !StandInServer.photo(ids[20]).isTrashed,
             "The items go to the trash in one request, then the album is deleted, and other people's items stay"
         )
+        app.hiddenIds = []
         await app.restoreFromTrash(ids: mine)
+        app.dropPill()
         StandInServer.state.withLock { $0.deletions = []; $0.refusesAlbums = true; $0.photos[ids[20]]?.owner = "me" }
-        let onlyAlbum = await app.deleteAlbum(id: "album")
+        let onlyAlbum = await delete()
         check(!onlyAlbum && StandInServer.state.withLock { $0.deletions } == ["/api/albums/album"] && !StandInServer.photo(ids[30]).isTrashed,
               "Deleting only the album touches no items")
         StandInServer.state.withLock { $0.refusesAlbums = false }
@@ -618,7 +628,21 @@ final class StandInServer: URLProtocol, @unchecked Sendable {
         var owner = "me"
     }
 
+    /// Details of a photo, as JSON.
+    struct Exif: @unchecked Sendable {
+        var values: [String: Any]
+        init(_ values: [String: Any]) { self.values = values }
+    }
+
     struct State {
+        /// Gone for good. One of them makes the server refuse the whole request.
+        var missingIds: Set<String> = []
+        var albumCover: String?
+        var albumDescription = ""
+        var exif: [String: Exif] = [:]
+        /// With a PIN, the Locked Folder has to be unlocked before its photos can be changed.
+        var pin: String?
+        var isUnlocked = false
         var photos: [String: Photo] = [:]
         var refuses = false
         var isDown = false
@@ -786,6 +810,7 @@ final class StandInServer: URLProtocol, @unchecked Sendable {
             if method == "DELETE" { state.deletions.append(path) }
             if method != "GET", state.refuses { return (400, ["message": "Not found or no asset.delete access"]) }
             let ids = body["ids"] as? [String] ?? []
+            if method != "GET", !path.hasSuffix("/album/assets"), !state.missingIds.isDisjoint(with: ids) { return (400, ["message": "Not found"]) }
             let inAlbum = state.photos.filter { $0.value.isInAlbum && !$0.value.isTrashed && $0.value.visibility != "locked" }.keys.sorted()
             let listed = state.photos.filter { _, photo in
                 if query.contains("visibility=locked") { return photo.visibility == "locked" && !photo.isTrashed }
@@ -795,9 +820,41 @@ final class StandInServer: URLProtocol, @unchecked Sendable {
             }.keys.sorted()
             let album: [String: Any] = [
                 "id": "album", "albumName": state.albumName, "ownerId": "me", "assetCount": inAlbum.count,
-                "shared": state.isAlbumShared, "lastModifiedAssetTimestamp": state.albumChangedAt
+                "description": state.albumDescription, "albumThumbnailAssetId": state.albumCover ?? NSNull(), "shared": state.isAlbumShared, "lastModifiedAssetTimestamp": state.albumChangedAt
             ]
+            func details(_ id: String) -> [String: Any] {
+                ["id": id, "type": "IMAGE", "ownerId": "me", "localDateTime": "2026-05-01T12:00:00.000Z", "exifInfo": state.exif[id]?.values ?? [:]]
+            }
             switch (method, path) {
+            case ("PATCH", "/api/albums/album"):
+                state.albumName = body["albumName"] as? String ?? state.albumName
+                state.albumDescription = body["description"] as? String ?? state.albumDescription
+                state.albumCover = body["albumThumbnailAssetId"] as? String ?? state.albumCover
+                return (200, album.merging([
+                    "albumName": state.albumName, "description": state.albumDescription, "albumThumbnailAssetId": state.albumCover ?? NSNull()
+                ]) { $1 })
+            case ("PUT", "/api/people/ann"):
+                state.personName = body["name"] as? String ?? ""
+                return (200, ["id": "ann", "name": state.personName])
+            case ("PUT", "/api/tags/tag/assets"), ("DELETE", "/api/tags/tag/assets"):
+                return (200, ids.map { id -> [String: Any] in
+                    let changes = state.photos[id]?.isTagged != (method == "PUT")
+                    state.photos[id]?.isTagged = method == "PUT"
+                    return ["id": id, "success": changes, "error": changes ? NSNull() : method == "PUT" ? "duplicate" : "not_found"]
+                })
+            case ("GET", "/api/auth/status"):
+                return (200, ["pinCode": state.pin != nil, "isElevated": state.isUnlocked])
+            case ("POST", "/api/auth/session/unlock"):
+                guard body["pinCode"] as? String == state.pin else { return (400, ["message": "Wrong PIN code"]) }
+                state.isUnlocked = true
+            case ("POST", "/api/auth/session/lock"):
+                state.isUnlocked = false
+            case ("GET", _) where state.exif[String(path.dropFirst("/api/assets/".count))] != nil:
+                return (200, details(String(path.dropFirst("/api/assets/".count))))
+            case ("PUT", _) where state.exif[String(path.dropFirst("/api/assets/".count))] != nil:
+                let id = String(path.dropFirst("/api/assets/".count))
+                state.exif[id]?.values.merge(body) { $1 }
+                return (200, details(id))
             case ("GET", "/api/server/features"):
                 return (200, ["trash": !state.isTrashOff])
             case ("DELETE", "/api/albums/album"):
@@ -856,7 +913,11 @@ final class StandInServer: URLProtocol, @unchecked Sendable {
             case ("POST", "/api/trash/restore/assets"):
                 for id in ids { state.photos[id]?.isTrashed = false }
             case ("PUT", "/api/assets"):
+                if state.pin != nil, !state.isUnlocked, ids.contains(where: { state.photos[$0]?.visibility == "locked" }) {
+                    return (400, ["message": "Not found or no asset.update access"])
+                }
                 for id in ids {
+                    if body["visibility"] as? String == "locked", state.pin != nil { state.photos[id]?.isInAlbum = false }
                     if let favorite = body["isFavorite"] as? Bool { state.photos[id]?.isFavorite = favorite }
                     if let visibility = body["visibility"] as? String { state.photos[id]?.visibility = visibility }
                 }

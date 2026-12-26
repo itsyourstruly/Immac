@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct SidebarView: View {
+    static let maxWidth: CGFloat = 300
+
     @Bindable var appState: AppState
     @Environment(\.openSettings) private var openSettings
 
@@ -32,7 +34,7 @@ struct SidebarView: View {
             ForEach(pageGroups) { pageGroup in
                 Section {
                     if let group = pageGroup.group {
-                        DisclosureGroup(group.title, isExpanded: expansion(of: group)) {
+                        DisclosureGroup(appState.settings.title(of: group), isExpanded: expansion(of: group)) {
                             rows(for: pageGroup.pages)
                         }
                     } else {
@@ -53,17 +55,19 @@ struct SidebarView: View {
                     }
                     .transition(.opacity)
                 }
-                StorageBarView(
-                    summary: appState.storageSummary,
-                    isLoading: appState.isLoadingStorage
-                )
+                if appState.settings.showServerStorage {
+                    StorageBarView(
+                        summary: appState.storageSummary,
+                        isLoading: appState.isLoadingStorage
+                    )
+                }
             }
             .animation(.easeInOut(duration: 0.25), value: missingFolders)
             .padding(.horizontal, 6)
             .padding(.bottom, 6)
         }
         // The panel on the right opens as wide as this, and its controls need the room
-        .navigationSplitViewColumnWidth(min: 230, ideal: 240, max: 300)
+        .navigationSplitViewColumnWidth(min: 230, ideal: 240, max: Self.maxWidth)
     }
 
     private func rows(for pages: [SidebarSection]) -> some View {

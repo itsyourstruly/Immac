@@ -66,7 +66,7 @@ struct MorphingToolbarView: View {
                         .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.borderless)
-                .help("Info Inspector (I)")
+                .help("Info (I)")
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)

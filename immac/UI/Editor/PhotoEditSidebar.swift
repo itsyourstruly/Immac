@@ -69,10 +69,6 @@ struct PhotoEditSidebar: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .confirmationDialog(session.discardQuestion, isPresented: $session.isConfirmingDiscard) {
-            Button("Discard Changes", role: .destructive) { appState.discardPhotoEdit() }
-            Button("Keep Editing", role: .cancel) {}
-        }
     }
 
     private var tools: some View {
@@ -85,10 +81,12 @@ struct PhotoEditSidebar: View {
                     Divider()
                     if session.video != nil {
                         section("Speed and Volume", isOpen: $showsSpeed) { speedAndVolume }
-                    } else {
-                        section("Filters", isOpen: $showsFilters) { filters }
                         Divider()
-                        section("Adjust", isOpen: $showsAdjust) { adjustments }
+                    }
+                    section("Filters", isOpen: $showsFilters) { filters }
+                    Divider()
+                    section("Adjust", isOpen: $showsAdjust) { adjustments }
+                    if session.video == nil {
                         Divider()
                         section("Repair", isOpen: repairOpen) { repair }
                         Divider()

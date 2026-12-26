@@ -10,25 +10,7 @@ struct ArchiveSectionView: View {
     @State private var monthMarkers: [LayoutMonthMarker] = []
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("\(archivedAssets.count) item\(archivedAssets.count == 1 ? "" : "s") in Archive")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if !appState.selectedAssetIds.isEmpty {
-                    Button("Unarchive") {
-                        Task { await appState.moveAssets(ids: Array(appState.selectedAssetIds), to: .library) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!appState.capabilities.canUpdate)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-
-            Divider()
-
+        Group {
             if archivedAssets.isEmpty {
                 EmptyPageView("Archive is Empty")
             } else {
@@ -77,6 +59,10 @@ struct ArchiveSectionView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .selectionBar(appState, assets: archivedAssets, extra: appState.capabilities.canUpdate ? SelectionBarExtra(
+            title: "Unarchive", systemImage: "tray.and.arrow.up"
+        ) { ids in Task { await appState.moveAssets(ids: ids, to: .library) } } : nil)
         .task {
             await appState.refreshArchiveFromServer()
         }

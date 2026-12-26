@@ -55,6 +55,10 @@ extension AppState {
         // Already in the album, or not in it anymore, is what was asked for
         let isDone = { (result: AlbumAssetResultDTO) in result.success || result.error == (adds ? "duplicate" : "not_found") }
         let done = Set(results.filter(isDone).map(\.id))
+        noteMembership(
+            .album, id: id, name: name, adds: adds, changed: Set(results.filter(\.success).map(\.id)),
+            cover: albums.first { $0.id == id }?.albumThumbnailAssetId
+        )
         albumContentsChanged(in: id)
         refreshShownLists()
 

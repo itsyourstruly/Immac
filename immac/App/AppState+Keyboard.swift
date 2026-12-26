@@ -11,6 +11,12 @@ extension AppState {
         }
     }
 
+    /// Command-Z. Text fields, the photo editor and other windows have their own.
+    func canUndo(in window: NSWindow?) -> Bool {
+        lastUndo != nil && photoEditor == nil && window != nil && window === gridBridge.overlayContainerView?.window
+            && !(window?.firstResponder is NSText)
+    }
+
     /// Not while typing, and not from another window or a sheet in front of the photos.
     static func selectsPhotos(in window: NSWindow?, gridWindow: NSWindow?) -> Bool {
         guard let window, let gridWindow else { return window == nil }

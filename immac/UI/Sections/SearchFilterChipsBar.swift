@@ -3,102 +3,78 @@ import SwiftUI
 struct SearchFilterChipsBar: View {
     @Bindable var appState: AppState
     @State private var showDatePopover: Bool = false
+    @Environment(\.appearsActive) private var appearsActive
 
     var body: some View {
-        HStack(spacing: 8) {
-            ForEach(SearchModeChip.allCases) { mode in
-                Button {
-                    appState.searchMode = mode
-                    Task { await appState.performSearch() }
-                } label: {
-                    Text(mode.rawValue)
-                        .font(.caption.weight(.medium))
+        HStack(spacing: 14) {
+            Menu {
+                Picker("Search by", selection: searching($appState.searchMode)) {
+                    ForEach(SearchModeChip.allCases) { Text($0.rawValue).tag($0) }
                 }
-                .buttonStyle(.bordered)
-                .tint(appState.searchMode == mode ? .accentColor : nil)
-                .controlSize(.small)
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } label: {
+                icon("line.3.horizontal.decrease")
             }
+            .help("Search by \(appState.searchMode.rawValue)")
+            .accessibilityLabel("Search by")
+            .accessibilityValue(appState.searchMode.rawValue)
 
-            Divider()
-                .frame(height: 16)
+            Button { searching($appState.searchVideosOnly).wrappedValue.toggle() } label: {
+                icon(appState.searchVideosOnly ? "video.fill" : "video", color: appState.searchVideosOnly ? .blue : nil)
+            }
+            .help("Videos Only")
+            .accessibilityLabel("Videos Only")
+            .accessibilityAddTraits(appState.searchVideosOnly ? .isSelected : [])
 
-            Toggle(isOn: Binding(
-                get: { appState.searchVideosOnly },
-                set: {
-                    appState.searchVideosOnly = $0
-                    Task { await appState.performSearch() }
+            if appState.searchScope.kind != .favorites {
+                Button { searching($appState.searchFavoritesOnly).wrappedValue.toggle() } label: {
+                    icon(appState.searchFavoritesOnly ? "heart.fill" : "heart", color: appState.searchFavoritesOnly ? .red : nil)
                 }
-            )) {
-                Label("Videos", systemImage: "video")
-                    .font(.caption.weight(.medium))
+                .help("Favorites Only")
+                .accessibilityLabel("Favorites Only")
+                .accessibilityAddTraits(appState.searchFavoritesOnly ? .isSelected : [])
             }
-            .toggleStyle(.button)
-            .controlSize(.small)
-
-            Toggle(isOn: Binding(
-                get: { appState.searchFavoritesOnly },
-                set: {
-                    appState.searchFavoritesOnly = $0
-                    Task { await appState.performSearch() }
-                }
-            )) {
-                Label("Favorites", systemImage: "heart")
-                    .font(.caption.weight(.medium))
-            }
-            .toggleStyle(.button)
-            .tint(.red)
-            .controlSize(.small)
 
             if !appState.people.isEmpty {
                 Menu {
-                    Button("Any Person") {
-                        appState.searchPersonId = nil
-                        Task { await appState.performSearch() }
-                    }
+                    Button("Any Person") { searching($appState.searchPersonId).wrappedValue = nil }
                     Divider()
                     ForEach(appState.people.prefix(40)) { person in
-                        Button(person.name.isEmpty ? "Unnamed Person" : person.name) {
-                            appState.searchPersonId = person.id
-                            Task { await appState.performSearch() }
+                        Button(person.name.isEmpty ? "Unnamed" : person.name) {
+                            searching($appState.searchPersonId).wrappedValue = person.id
                         }
                     }
                 } label: {
-                    Label(activePersonName ?? "People", systemImage: "person")
-                        .font(.caption.weight(.medium))
+                    icon(appState.searchPersonId == nil ? "person" : "person.fill", color: appState.searchPersonId == nil ? nil : .blue)
                 }
-                .controlSize(.small)
+                .help(activePersonName.map { "Person: \($0)" } ?? "People")
+                .accessibilityLabel("People")
+                .accessibilityValue(activePersonName ?? "Any Person")
             }
 
             if !appState.cities.isEmpty {
                 Menu {
-                    Button("Any Place") {
-                        appState.searchCity = nil
-                        Task { await appState.performSearch() }
-                    }
+                    Button("Any Place") { searching($appState.searchCity).wrappedValue = nil }
                     Divider()
                     ForEach(appState.cities.prefix(50), id: \.self) { city in
-                        Button(city) {
-                            appState.searchCity = city
-                            Task { await appState.performSearch() }
-                        }
+                        Button(city) { searching($appState.searchCity).wrappedValue = city }
                     }
                 } label: {
-                    Label(appState.searchCity ?? "Places", systemImage: "mappin.and.ellipse")
-                        .font(.caption.weight(.medium))
+                    icon("mappin.and.ellipse", color: appState.searchCity == nil ? nil : .blue)
                 }
-                .controlSize(.small)
+                .help(appState.searchCity.map { "Place: \($0)" } ?? "Places")
+                .accessibilityLabel("Places")
+                .accessibilityValue(appState.searchCity ?? "Any Place")
             }
 
-            // Native macOS Graphical Calendar Dropdown Popover (outside ScrollView so popover always anchors reliably!)
-            Button {
-                showDatePopover.toggle()
-            } label: {
-                Label(dateLabel, systemImage: "calendar")
-                    .font(.caption.weight(.medium))
+            Button { showDatePopover.toggle() } label: {
+                // There is no filled calendar
+                icon("calendar", color: hasDates ? .blue : nil)
             }
-            .buttonStyle(.bordered)
-            .tint((appState.searchDateAfter != nil || appState.searchDateBefore != nil) ? .accentColor : nil)
-            .controlSize(.small)
+            .help(hasDates ? "Dates: \(dateLabel)" : dateLabel)
+            .accessibilityLabel("Date Range")
+            .accessibilityValue(hasDates ? dateLabel : "Any Date")
             .popover(isPresented: $showDatePopover, arrowEdge: .bottom) {
                 DateRangePicker(
                     draft: DateRangeDraft(from: appState.searchDateAfter, to: appState.searchDateBefore), oldestYear: oldestYear
@@ -112,20 +88,40 @@ struct SearchFilterChipsBar: View {
             Spacer(minLength: 0)
 
             if !appState.searchQueryOrFiltersEmpty {
-                Button("Clear") {
-                    appState.clearSearch()
-                }
-                .buttonStyle(.borderless)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                Button { appState.clearSearch() } label: { icon("xmark") }
+                    .help("Clear Search")
+                    .accessibilityLabel("Clear Search")
             }
         }
+        .buttonStyle(.plain)
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        // Outside the toolbar, macOS doesn't gray icons in a window in the background
+        .opacity(appearsActive ? 1 : 0.4)
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.bar)
         .overlay(alignment: .bottom) { Divider() }
         .task { appState.refreshShownLists() }
+    }
+
+    private var hasDates: Bool { appState.searchDateAfter != nil || appState.searchDateBefore != nil }
+
+    private func icon(_ name: String, color: Color? = nil) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 14))
+            .toolbarIconColor(color)
+            .frame(width: 22, height: 22)
+            .contentShape(Rectangle())
+    }
+
+    /// Searches again with the changed option.
+    private func searching<Value>(_ option: Binding<Value>) -> Binding<Value> {
+        Binding { option.wrappedValue } set: { newValue in
+            option.wrappedValue = newValue
+            Task { await appState.performSearch() }
+        }
     }
 
     private var activePersonName: String? {

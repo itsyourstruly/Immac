@@ -80,7 +80,7 @@ struct ChecklistSheet<Prompt: ViewModifier>: View {
                 if members == nil && problem == nil {
                     ProgressView().controlSize(.small)
                 } else if assetIds.count > 1 {
-                    Text("\(assetIds.count) items")
+                    Text("\(assetIds.count) item\(assetIds.count == 1 ? "" : "s")")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }

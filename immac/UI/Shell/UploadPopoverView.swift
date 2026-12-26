@@ -3,48 +3,55 @@ import AppKit
 
 struct UploadPopoverView: View {
     @Bindable var uploadManager: UploadManager
+    /// All uploads together.
+    let run: TransferRun
     let onSelectMedia: () -> Void
     let onRestore: (UUID, String) -> Void
     let onShowInLibrary: (String) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Upload")
-                    .font(.headline)
-                Spacer()
-                if uploadManager.items.contains(where: { $0.status.isFinished }) {
-                    Button("Clear Finished") {
-                        uploadManager.clearFinished()
-                    }
-                    .buttonStyle(.plain)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-            }
-
-            Button {
-                onSelectMedia()
-            } label: {
-                Label("Select Media…", systemImage: "plus.rectangle.on.folder")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-
             if uploadManager.items.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "arrow.up.doc")
-                        .font(.title2)
-                        .foregroundStyle(.tertiary)
-                    Text("Drag & drop photos, videos, or folders anywhere on the window.")
+                Button(action: onSelectMedia) {
+                    VStack(spacing: 6) {
+                        Image(systemName: "photo.badge.plus")
+                            .font(.title2)
+                            .foregroundStyle(.blue)
+                        Text("Click to select media, or drag & drop photos, videos, or folders anywhere on the window.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 30)
+                    .padding(.horizontal, 14)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Select Media")
+            } else {
+                HStack {
+                    Text("Upload")
+                        .font(.headline)
+                    Spacer()
+                    if uploadManager.items.contains(where: { $0.status.isFinished }) {
+                        Button("Clear Finished") {
+                            uploadManager.clearFinished()
+                        }
+                        .buttonStyle(.plain)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+                    }
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 16)
-            } else {
                 Divider()
+                if let fraction = run.fraction {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Uploading \(run.current) of \(run.total) · \(Int(fraction * 100))%")
+                            .font(.caption.weight(.medium).monospacedDigit())
+                        ProgressView(value: fraction)
+                            .progressViewStyle(.linear)
+                    }
+                }
                 ScrollView {
                     LazyVStack(spacing: 8) {
                         ForEach(uploadManager.items) { item in
@@ -82,7 +89,7 @@ struct UploadPopoverView: View {
                 }
             }
         }
-        .padding(14)
+        .padding(uploadManager.items.isEmpty ? 0 : 14)
         .frame(width: 320)
     }
 }

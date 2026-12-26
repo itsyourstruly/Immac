@@ -50,7 +50,7 @@ struct DateScrollbarOverlay: View {
             HStack(spacing: 8) {
                 Spacer()
 
-                if showCapsule && !activeMarkerTitle.isEmpty {
+                if AppSettings.shared.showDateOnScrollbar && showCapsule && !activeMarkerTitle.isEmpty {
                     Text(activeMarkerTitle)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)

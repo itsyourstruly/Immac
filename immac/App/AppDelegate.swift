@@ -77,7 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         appState.uploadManager.enqueue(urls: urls)
-        appState.showToast("Uploading \(urls.count) item(s) in background")
+        appState.showToast("Uploading \(urls.count) item\(urls.count == 1 ? "" : "s") in background", icon: "arrow.up.circle", waits: true)
     }
 
     private func attach(appState: AppState) {
@@ -285,7 +285,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Asks before quitting would lose an unsaved photo edit.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let warning = appState?.photoEditor?.quitWarning else { return .terminateNow }
+        guard let warning = appState?.photoEditor?.quitWarning else {
+            // An album that would be deleted in a moment stays
+            appState?.dropWaitingDeletion()
+            return .terminateNow
+        }
         if let window = sender.windows.first(where: { $0.canBecomeMain && $0.identifier?.rawValue == "main" && $0.isVisible }) {
             // Shown right away, so it doesn't come forward over the question.
             sender.activate(ignoringOtherApps: true)
@@ -297,7 +301,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.messageText = warning
         alert.addButton(withTitle: "Quit")
         alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+        guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+        appState?.dropWaitingDeletion()
+        return .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {

@@ -8,6 +8,8 @@ struct MultiSelectActionBar: View {
     var canDownload: Bool = true
     var canAddToAlbum: Bool = true
     var canTag: Bool = true
+    var extra: SelectionBarExtra?
+    var onExtra: () -> Void = {}
     let onFavorite: () -> Void
     let onAddToAlbum: () -> Void
     let onTag: () -> Void
@@ -42,6 +44,15 @@ struct MultiSelectActionBar: View {
                 .controlSize(.small)
                 .disabled(!canDelete)
             } else {
+                if let extra {
+                    Button(action: onExtra) {
+                        Image(systemName: extra.systemImage)
+                            .frame(width: 26, height: 26)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(extra.title)
+                }
+
                 // Order: Add to Album, Tag, Download, Favorite, Share, Trash, X
                 if canAddToAlbum {
                     Button {

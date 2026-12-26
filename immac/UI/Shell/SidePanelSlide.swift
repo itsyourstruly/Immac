@@ -22,6 +22,14 @@ final class SidePanelSlide {
     private var panel: SidePanelView?
     private var isOpen = false
     private var updates: NSObjectProtocol?
+    /// While a photo is open, the search field stays away also without the panel.
+    private var isPhotoOpen = false
+    private var searchUpdates: NSObjectProtocol?
+    private var middleUpdates: NSKeyValueObservation?
+    private var emptyMiddle: NSToolbarItem.Identifier?
+
+    private static let searchWidth: CGFloat = 180
+    private static let searchWidthId = "immac.searchWidth"
     private var settling: Task<Void, Never>?
 
     /// How wide the left sidebar is, and whether it shows. `view` is anything on the page next to it.
@@ -95,11 +103,11 @@ final class SidePanelSlide {
         }
         let covered = Self.coveredViews(of: window), search = Self.searchView(of: window)
         if open { Self.hideSearch(in: window) }
-        for item in covered where open ? item !== search : item.isHidden || item.alphaValue < 1 {
+        for item in covered where item === search ? !open && !isPhotoOpen : open || item.isHidden || item.alphaValue < 1 {
             let opacity = item.isHidden ? 0 : item.layer?.presentation()?.opacity ?? 1
             item.isHidden = false
             item.alphaValue = open ? 0 : 1
-            if isAnimated { Self.fade(item, from: opacity) }
+            if isAnimated, item !== search { Self.fade(item, from: opacity) }
         }
         if open, let editor = window.firstResponder as? NSView, covered.contains(where: editor.isDescendant) { window.makeFirstResponder(nil) }
 
@@ -117,11 +125,109 @@ final class SidePanelSlide {
         settling?.cancel()
         stopKeepingCovered()
         if let window = panel?.window { Self.sidebarButton(of: window)?.isHidden = false
-            Self.coveredViews(of: window).forEach { $0.isHidden = false; $0.alphaValue = 1 } }
+            let search = isPhotoOpen ? Self.searchView(of: window) : nil
+            Self.coveredViews(of: window).filter { $0 !== search }.forEach { $0.isHidden = false; $0.alphaValue = 1 } }
         panel?.removeFromSuperview()
         panel = nil
         onResize = nil
         isOpen = false
+    }
+
+    /// Takes the search field out of the toolbar while a photo is open, so the photo's buttons get its room too.
+    func photoChanged(isOpen isPhotoOpen: Bool, in window: NSWindow) {
+        if self.isPhotoOpen != isPhotoOpen { Self.skipToolbarFades(in: window) }
+        self.isPhotoOpen = isPhotoOpen
+        if isPhotoOpen, let editor = window.firstResponder as? NSView, let search = Self.searchView(of: window), editor.isDescendant(of: search) {
+            window.makeFirstResponder(nil)
+        }
+        Self.settleSearch(in: window, isPhotoOpen: isPhotoOpen, isPanelOpen: isOpen)
+        // Every page sets it again
+        window.toolbar.map(freeMiddle)
+        middleUpdates = window.toolbar?.observe(\.centeredItemIdentifiers) { [weak self] toolbar, _ in
+            MainActor.assumeIsolated { self?.freeMiddle(of: toolbar) }
+        }
+        // The toolbar can make it anew at any time
+        searchUpdates.map(NotificationCenter.default.removeObserver)
+        searchUpdates = NotificationCenter.default.addObserver(forName: NSWindow.didUpdateNotification, object: window, queue: nil) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                window.toolbar.map(self.freeMiddle)
+                Self.settleSearch(in: window, isPhotoOpen: self.isPhotoOpen, isPanelOpen: self.isOpen)
+            }
+        }
+    }
+
+    /// Gives the search field its width, and shows or hides it at once. Left alone, it grows into all the room that a page's
+    /// buttons leave. Hiding the whole toolbar item instead would make macOS fade it.
+    private static func settleSearch(in window: NSWindow, isPhotoOpen: Bool, isPanelOpen: Bool) {
+        guard let item = searchItem(of: window) else { return }
+        let field = item.searchField, width = isPhotoOpen ? 1 : searchWidth
+        let known = field.constraints.first { $0.identifier == searchWidthId }
+        let limit = known ?? field.widthAnchor.constraint(lessThanOrEqualToConstant: width)
+        let isChanging = known.map { $0.constant != width } ?? true
+        // With the buttons, or its empty glass would show for a moment
+        if isPhotoOpen { hideSearch(in: window, isAlone: false) }
+        guard isChanging || item.preferredWidthForSearchField != width else { return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            CATransaction.setDisableActions(true)
+            limit.identifier = searchWidthId
+            limit.constant = width
+            limit.isActive = true
+            item.preferredWidthForSearchField = width
+            if isChanging, !isPhotoOpen, !isPanelOpen {
+                window.layoutIfNeeded()
+                showSearch(in: window)
+            }
+        }
+    }
+
+    /// Where there is nothing to see in the middle, it needn't be centered. macOS would keep as much room free on its left as on
+    /// its right, and take that from the search field. The gap before the search field goes too, so a page's buttons stay next to it.
+    private func freeMiddle(of toolbar: NSToolbar) {
+        let items = toolbar.items
+        if let empty = items.first(where: { toolbar.centeredItemIdentifiers.contains($0.itemIdentifier) && ($0.view?.fittingSize.width ?? 100) <= 1 }) {
+            emptyMiddle = empty.itemIdentifier
+            toolbar.centeredItemIdentifiers.remove(empty.itemIdentifier)
+        }
+        let isEmpty = items.contains { $0.itemIdentifier == emptyMiddle }
+        guard let search = items.firstIndex(where: { $0 is NSSearchToolbarItem }), search > 0 else { return }
+        let gap = items[search - 1]
+        if gap.itemIdentifier == .flexibleSpace, gap.isHidden != isEmpty { gap.isHidden = isEmpty }
+    }
+
+    /// When buttons come and go, macOS fades the glass behind all of them for a moment, and the search field with it.
+    /// This takes the fades away before they are drawn, until the buttons have settled.
+    private static func skipToolbarFades(in window: NSWindow) {
+        let end = CACurrentMediaTime() + 0.4
+        // The last thing before Core Animation draws, which has the order 2000000. It can also draw in between.
+        let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.allActivities.rawValue, true, 1_999_999) { observer, _ in
+            MainActor.assumeIsolated {
+                if let bar = titlebar(of: window), let layer = bar.layer {
+                    // Drawing would lay it out, and add them only then
+                    bar.layoutSubtreeIfNeeded()
+                    layer.layoutIfNeeded()
+                    removeFades(from: layer)
+                }
+            }
+            if CACurrentMediaTime() > end { CFRunLoopObserverInvalidate(observer) }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    }
+
+    private static func removeFades(from layer: CALayer) {
+        for key in layer.animationKeys() ?? [] {
+            let animation = layer.animation(forKey: key)
+            if animation is CATransition || (animation as? CAPropertyAnimation)?.keyPath == "opacity" { layer.removeAnimation(forKey: key) }
+        }
+        layer.sublayers?.forEach(removeFades)
+    }
+
+    /// Everything along the top of the window, with the toolbar in it.
+    private static func titlebar(of window: NSWindow) -> NSView? {
+        guard let button = window.standardWindowButton(.closeButton), let frame = window.contentView?.superview else { return nil }
+        return sequence(first: button as NSView, next: \.superview).first { $0.superview === frame }
     }
 
     /// The left sidebar was opened or closed by hand while the panel is open.
@@ -187,11 +293,18 @@ final class SidePanelSlide {
     }
 
     private static func searchView(of window: NSWindow) -> NSView? {
-        window.toolbar?.items.lazy.compactMap { ($0 as? NSSearchToolbarItem)?.searchField }.first.flatMap { toolbarView(around: $0, in: window) }
+        // In a narrow window there is only a button with an icon
+        guard let item = searchItem(of: window),
+              let view = [item.searchField, (item as NSToolbarItem).view].lazy.compactMap({ $0 }).first(where: { $0.window === window }) else { return nil }
+        return toolbarView(around: view, in: window)
+    }
+
+    private static func searchItem(of window: NSWindow) -> NSSearchToolbarItem? {
+        window.toolbar?.items.lazy.compactMap { $0 as? NSSearchToolbarItem }.first
     }
 
     /// Takes the search field and its glass off the screen at once, without waiting for anything else to be laid out.
-    static func hideSearch(in window: NSWindow) {
+    static func hideSearch(in window: NSWindow, isAlone: Bool = true) {
         guard let search = searchView(of: window), !search.isHidden else { return }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0
@@ -202,7 +315,7 @@ final class SidePanelSlide {
             search.alphaValue = 0
             search.isHidden = true
         }
-        CATransaction.flush()
+        if isAlone { CATransaction.flush() }
     }
 
     /// The panel was closed again before it began to move.
