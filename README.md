@@ -1,4 +1,4 @@
-# Immac
+# immac
 
 Unofficial Immich client for macOS. It is a native app for browsing, editing and uploading to your self-hosted [Immich](https://immich.app) library.
 
