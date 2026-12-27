@@ -335,7 +335,8 @@ actor ImmichAPIClient {
         baseURLOverride: URL? = nil,
         extraHeaders: [String: String] = [:],
         requiresAuth: Bool = true,
-        retries: Int = 3
+        retries: Int = 3,
+        timeout: TimeInterval = 30
     ) async throws -> T {
         let req = try makeRequest(
             path: path,
@@ -344,7 +345,8 @@ actor ImmichAPIClient {
             body: body,
             baseURLOverride: baseURLOverride,
             extraHeaders: extraHeaders,
-            requiresAuth: requiresAuth
+            requiresAuth: requiresAuth,
+            timeout: timeout
         )
         let (data, _) = try await performRaw(req, retries: retries)
         do {
@@ -395,14 +397,42 @@ actor ImmichAPIClient {
 
     // MARK: - Health & Authentication
 
-    func pingServer(baseURL: URL) async throws -> ServerPingResponse {
-        try await requestJSON(
+    /// Finds out how to reach the server a person typed: over https if that works, else over http.
+    /// Sends no sign-in, so the person can still say no to http.
+    func findServer(_ address: String) async throws -> URL {
+        let typed = try Self.normalizeServerURL(address)
+        let secure = try Self.url(typed, scheme: "https"), plain = try Self.url(typed, scheme: "http")
+        do {
+            try await ping(secure)
+            return secure
+        } catch let secureError {
+            try Task.checkCancellation()
+            do {
+                try await ping(plain)
+                return plain
+            } catch let plainError {
+                throw typed == plain ? plainError : secureError
+            }
+        }
+    }
+
+    private static func url(_ url: URL, scheme: String) throws -> URL {
+        var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        parts?.scheme = scheme
+        guard let changed = parts?.url else { throw ImmichAPIError.invalidServerURL(url.absoluteString) }
+        return changed
+    }
+
+    private func ping(_ baseURL: URL) async throws {
+        let answer = try await requestJSON(
             ServerPingResponse.self,
             path: "server/ping",
             baseURLOverride: baseURL,
             requiresAuth: false,
-            retries: 1
+            retries: 0,
+            timeout: 10
         )
+        guard answer.res.lowercased() == "pong" else { throw ImmichAPIError.invalidResponse }
     }
 
     func fetchServerAbout() async throws -> ServerAboutDTO {

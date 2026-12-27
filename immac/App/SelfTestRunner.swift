@@ -181,6 +181,8 @@ enum SelfTestRunner {
             check(false, "URL normalization threw unexpected error: \(error)")
         }
 
+        await ServerAddressSelfTest.run(check)
+
         // Phase 1: Keychain Round-Trip
         do {
             let testKC = KeychainManager(service: "amo.immac.selftest", account: UUID().uuidString)
