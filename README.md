@@ -2,6 +2,8 @@
 
 Unofficial Immich client for macOS. It is a native app for browsing, editing and uploading to your self-hosted [Immich](https://immich.app) library.
 
+**[Download for macOS](https://itsyourstruly.github.io/Immac/)**
+
 ## Requirements
 
 - macOS 15 or later (Markup needs macOS 26)
