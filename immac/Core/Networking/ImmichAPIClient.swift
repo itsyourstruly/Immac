@@ -1048,8 +1048,9 @@ actor ImmichAPIClient {
         try await requestJSON([DuplicateGroupDTO].self, path: "duplicates")
     }
 
-    func deleteDuplicateGroup(id: String) async throws {
-        try await requestVoid(path: "duplicates/\(id)", method: "DELETE")
+    /// The photos stay, but no longer count as duplicates of each other.
+    func dismissDuplicateGroups(ids: [String]) async throws {
+        try await requestVoid(path: "duplicates", method: "DELETE", body: try encoder.encode(["ids": ids]))
     }
 
     func fetchLockedAssets() async throws -> [AssetResponseDTO] {

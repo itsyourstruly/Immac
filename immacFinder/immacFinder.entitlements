@@ -6,5 +6,9 @@
 	<array>
 		<string>$(TeamIdentifierPrefix)amo.immac</string>
 	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)amo.immac</string>
+	</array>
 </dict>
 </plist>

@@ -5,8 +5,14 @@ struct DuplicatesSectionView: View {
     @State private var groups: [DuplicateGroupDTO] = []
     @State private var selectedKeepIds: [String: String] = [:]
     @State private var isLoading = false
+    @State private var isTrashing = false
+    @State private var confirmTrashAll = false
+    @State private var isPermanent = false
     /// Goes up to look for duplicates again.
     @State private var round = 0
+
+    /// All photos but the ones to keep.
+    private var trashCount: Int { groups.reduce(0) { $0 + max(0, $1.assets.count - 1) } }
 
     var body: some View {
         ScrollView {
@@ -25,7 +31,7 @@ struct DuplicatesSectionView: View {
                                 Spacer()
                                 Button("Dismiss") {
                                     Task {
-                                        try? await appState.apiClient.deleteDuplicateGroup(id: group.duplicateId)
+                                        try? await appState.apiClient.dismissDuplicateGroups(ids: [group.duplicateId])
                                         groups.removeAll { $0.id == group.id }
                                     }
                                 }
@@ -33,16 +39,16 @@ struct DuplicatesSectionView: View {
                                 .controlSize(.small)
 
                                 Button("Keep Selected & Trash Others") {
-                                    Task { await resolve(group: group) }
+                                    Task { await resolve([choice(for: group)].compactMap { $0 }) }
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
-                                .disabled(!appState.capabilities.canDelete)
+                                .disabled(!appState.capabilities.canDelete || isTrashing)
                             }
 
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 12) {
-                                    let keepId = selectedKeepIds[group.id] ?? group.assets.first?.id
+                                    let keepId = choice(for: group)?.keepId
                                     ForEach(group.assets) { dto in
                                         let isKeep = (dto.id == keepId)
                                         DuplicateCandidateCard(
@@ -75,7 +81,39 @@ struct DuplicatesSectionView: View {
                     .help("Look for Duplicates Again")
                 }
                 .withoutGlass()
+
+                if trashCount > 0 {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(role: .destructive) { [appState, isPermanent = $isPermanent, isShown = $confirmTrashAll] in
+                            Task { await Self.askToTrashAll(appState, isPermanent: isPermanent, isShown: isShown) }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("(\(trashCount.formatted()))")
+                                    .monospacedDigit()
+                                Image(systemName: "trash")
+                            }
+                            .toolbarIconColor(.red)
+                        }
+                        .help("Trash All Duplicates")
+                        .disabled(!appState.capabilities.canDelete || isLoading || isTrashing)
+                    }
+                    .withoutGlass()
+                }
             }
+        }
+        .confirmationDialog(
+            trashCount == 1 ? "Trash 1 duplicate?" : "Trash all \(trashCount.formatted()) duplicates?",
+            isPresented: $confirmTrashAll,
+            titleVisibility: .visible
+        ) {
+            Button(isPermanent ? "Delete Permanently" : "Trash All Duplicates", role: .destructive) {
+                Task { await resolve(groups.compactMap(choice)) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(isPermanent
+                ? "The item marked Keep in each group stays. Your server's trash is turned off, so all others are deleted for good."
+                : "The item marked Keep in each group stays. All others move to Trash.")
         }
         .task(id: [round, appState.duplicatesRevision]) {
             await loadDuplicates()
@@ -87,33 +125,28 @@ struct DuplicatesSectionView: View {
         defer { isLoading = false }
         if let fetched = try? await appState.apiClient.fetchDuplicates() {
             groups = fetched
-            for g in fetched where selectedKeepIds[g.id] == nil {
-                // Default to keeping the largest file
-                let largest = g.assets.max {
-                    ($0.exifInfo?.fileSizeInByte ?? 0) < ($1.exifInfo?.fileSizeInByte ?? 0)
-                }
-                selectedKeepIds[g.id] = largest?.id ?? g.assets.first?.id
-            }
         }
     }
 
-    private func resolve(group: DuplicateGroupDTO) async {
-        guard let keepId = selectedKeepIds[group.id] ?? group.assets.first?.id else { return }
-        let trashIds = group.assets.map(\.id).filter { $0 != keepId }
-        // When the server refuses, the group stays so it can be tried again
-        if !trashIds.isEmpty, await !appState.moveToTrash(
-            ids: trashIds, message: "Kept 1 and moved \(trashIds.count) to Trash",
-            alsoUndo: { [appState] in
-                // The group is gone once it was sorted out, so the photos are put together again
-                try? await appState.apiClient.bulkUpdateAssets(
-                    BulkAssetUpdateRequest(ids: group.assets.map(\.id), duplicateId: group.duplicateId)
-                )
-                appState.duplicatesRevision += 1
-            },
-            retry: { await resolve(group: group) }
-        ) { return }
-        try? await appState.apiClient.deleteDuplicateGroup(id: group.duplicateId)
-        groups.removeAll { $0.id == group.id }
+    private func choice(for group: DuplicateGroupDTO) -> DuplicateChoice? { DuplicateChoice(group, picked: selectedKeepIds[group.id]) }
+
+    private func resolve(_ choices: [DuplicateChoice]) async {
+        isTrashing = true
+        defer { isTrashing = false }
+        // When the server refuses, the groups stay so it can be tried again
+        guard await appState.trashDuplicates(choices, retry: { await resolve(choices) }) else { return }
+        let done = Set(choices.map(\.group.id))
+        groups.removeAll { done.contains($0.id) }
+    }
+
+    /// Without a trash on the server the photos would be gone for good, and the question has to say so.
+    private static func askToTrashAll(_ appState: AppState, isPermanent: Binding<Bool>, isShown: Binding<Bool>) async {
+        do {
+            isPermanent.wrappedValue = try await !appState.apiClient.isTrashEnabled()
+            isShown.wrappedValue = true
+        } catch {
+            appState.showToast("Couldn't reach the server: \(error.localizedDescription)")
+        }
     }
 }
 

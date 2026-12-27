@@ -8,7 +8,7 @@ import SwiftUI
 @MainActor
 enum AssetRemovalSelfTest {
     /// Independent of each other, so they can run at the same time in separate processes.
-    enum Part: String, CaseIterable { case removal, sync, stacks, library, window, requests, updates, albums, undo }
+    enum Part: String, CaseIterable { case removal, sync, stacks, library, window, requests, updates, albums, undo, duplicates }
 
     static func run(_ part: Part, check: (Bool, String) -> Void) async {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("immac-selftest-\(UUID().uuidString)", isDirectory: true)
@@ -38,6 +38,7 @@ enum AssetRemovalSelfTest {
         if part == .requests { return await checkRequests(app, ids, check) }
         if part == .updates { return await checkUpdates(app, album, ids, in: folder, check) }
         if part == .albums { return await checkAlbums(app, album, ids, check) }
+        if part == .duplicates { return await checkDuplicates(app, ids, check) }
         if part == .undo { return await checkUndo(app, album, ids, check) }
 
         let albumPage = Page(AlbumDetailView(appState: app, album: album, backTitle: "Albums", onBack: {}, onChanged: {}))
@@ -656,6 +657,8 @@ final class StandInServer: URLProtocol, @unchecked Sendable {
         /// The deletions, in the order they came in.
         var deletions: [String] = []
         var isTrashOff = false
+        /// Photos by the group they are duplicates in.
+        var duplicates: [String: [String]] = [:]
         var refusesAlbums = false
         /// Files that can be downloaded, and how many bytes are sent every tenth of a second.
         var files: [String: Int] = [:]
@@ -857,6 +860,12 @@ final class StandInServer: URLProtocol, @unchecked Sendable {
                 return (200, details(id))
             case ("GET", "/api/server/features"):
                 return (200, ["trash": !state.isTrashOff])
+            case ("GET", "/api/duplicates"):
+                return (200, state.duplicates.sorted { $0.key < $1.key }.map { group, photos in
+                    ["duplicateId": group, "assets": photos.filter { state.photos[$0]?.isTrashed == false }.map(details)]
+                })
+            case ("DELETE", "/api/duplicates"):
+                for id in ids { state.duplicates[id] = nil }
             case ("DELETE", "/api/albums/album"):
                 if state.refusesAlbums { return (400, ["message": "Not found or no album.delete access"]) }
             case ("GET", "/api/albums/album"):
@@ -916,6 +925,7 @@ final class StandInServer: URLProtocol, @unchecked Sendable {
                 if state.pin != nil, !state.isUnlocked, ids.contains(where: { state.photos[$0]?.visibility == "locked" }) {
                     return (400, ["message": "Not found or no asset.update access"])
                 }
+                if let group = body["duplicateId"] as? String { state.duplicates[group] = ids }
                 for id in ids {
                     if body["visibility"] as? String == "locked", state.pin != nil { state.photos[id]?.isInAlbum = false }
                     if let favorite = body["isFavorite"] as? Bool { state.photos[id]?.isFavorite = favorite }

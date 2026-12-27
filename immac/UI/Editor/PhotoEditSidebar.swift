@@ -45,7 +45,6 @@ struct PhotoEditSidebar: View {
             footer
         }
         .padding([.horizontal, .bottom], 16)
-        .padding(.top, titlebarHeight == nil ? 16 : 0)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
@@ -82,11 +81,8 @@ struct PhotoEditSidebar: View {
                 .disabled(!session.canRedo)
         }
         .buttonStyle(.borderless)
-        .frame(height: titlebarHeight.map { max($0, 36) })
-        .padding(.horizontal, 12)
-        // The rest of the row moves the window, like the toolbar
-        .background { if titlebarHeight != nil { WindowDragArea() } }
-        .padding(.horizontal, -12)
+        .sidePanelHeader(titlebarHeight: titlebarHeight)
+        .padding(.horizontal, -16)
     }
 
     private var canReset: Bool { session.isReady && !session.isSaving && session.edit != PhotoEdit() }

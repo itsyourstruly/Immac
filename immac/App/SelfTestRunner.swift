@@ -200,6 +200,14 @@ enum SelfTestRunner {
             check(loaded?.authHeaders["x-api-key"] == "test-secret-12345", "API key uses x-api-key header")
             try testKC.delete()
             check(try testKC.load() == nil, "Keychain delete removes item")
+
+            check(testKC.saveOld(sample), "A sign-in from immac 1.0.1 is there")
+            check(try testKC.load() == sample && !testKC.hasOld, "It is found, and moves to the newer keychain")
+            check(try testKC.load() == sample, "where the next start finds it")
+            try testKC.delete()
+            check(testKC.saveOld(sample), "Another one that hasn't moved yet")
+            try testKC.delete()
+            check(try testKC.load() == nil && !testKC.hasOld, "is gone after signing out")
         } catch {
             check(false, "Keychain round-trip threw error: \(error)")
         }
@@ -565,6 +573,17 @@ enum SelfTestRunner {
             }
         }
         check(!multiOverlaps && multiFrames[0].minX == JustifiedPhotoLayoutEngine.multiSelectHorizontalInset, "Multi-select reduces side margins and guarantees zero tile overlap")
+        // Only two selected neighbors move apart
+        let picked: Set = [0, 1, 2, 5, 6]
+        let gaps = multiFrames.indices.dropLast().compactMap { i -> (isWide: Bool, width: CGFloat)? in
+            let gap = multiFrames[i + 1].minX - multiFrames[i].maxX
+            return gap > 0 ? (picked.contains(i) && picked.contains(i + 1), gap) : nil
+        }
+        let normalGap = JustifiedPhotoLayoutEngine.defaultSpacing
+        check(gaps.contains { $0.isWide } && gaps.contains { !$0.isWide } && gaps.allSatisfy { $0.isWide ? $0.width == normalGap + 4 : $0.width == normalGap },
+              "Selected photos next to each other get more space, all others keep theirs (\(gaps.map { Int($0.width) }))")
+        let lastFrames = [multiFrames, baseSelLayout.sections[0].itemFrames].map { frames in frames.filter { abs($0.midY - frames[1].midY) < 20 }.map(\.maxX).max() ?? 0 }
+        check(lastFrames == [996, 988], "and a row with selected photos still ends at the edge (\(lastFrames))")
 
         // Phase 5: Streaming SHA-1 & Disk-Streamed Multipart Builder
         do {

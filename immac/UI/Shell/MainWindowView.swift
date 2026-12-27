@@ -829,22 +829,19 @@ private struct SidePanel: View {
 
     static func save(width: CGFloat) { UserDefaults.standard.set(Double(width), forKey: widthKey) }
 
-    /// The editing tools begin at the top of the window. In full screen the toolbar would lie on them.
-    private var isNextToToolbar: Bool {
-        if case .edit = current ?? last { !bar.isFullScreen } else { false }
-    }
-
     private var current: Content? {
         if appState.showInspector, let asset = appState.currentViewerAsset { return .info(asset) }
         return appState.photoEditor.map { .edit($0) }
     }
 
     var body: some View {
+        // Begins at the top of the window. In full screen the toolbar would lie on it.
+        let titlebarHeight = bar.isFullScreen ? nil : bar.height
         VStack(spacing: 0) {
-            if !isNextToToolbar { WindowDragArea().frame(height: bar.height) }
+            if titlebarHeight == nil { WindowDragArea().frame(height: bar.height) }
             switch current ?? last {
-            case let .info(asset): AssetInfoInspectorView(asset: asset, appState: appState)
-            case let .edit(session): PhotoEditSidebar(session: session, appState: appState, titlebarHeight: isNextToToolbar ? bar.height : nil)
+            case let .info(asset): AssetInfoInspectorView(asset: asset, appState: appState, titlebarHeight: titlebarHeight)
+            case let .edit(session): PhotoEditSidebar(session: session, appState: appState, titlebarHeight: titlebarHeight)
             case nil: Color.clear
             }
         }

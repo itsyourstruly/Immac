@@ -83,7 +83,7 @@ struct TrashSectionView: View {
                         HStack(spacing: 4) {
                             Text("(\(trashedAssets.count.formatted()))")
                                 .monospacedDigit()
-                            Image(systemName: "trash")
+                            Image(systemName: "trash.slash")
                         }
                         .toolbarIconColor(.red)
                     }

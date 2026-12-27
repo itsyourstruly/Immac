@@ -35,8 +35,7 @@ final class AppUpdater: NSObject {
 
     /// Does nothing in copies run from Xcode, which an update would replace with the released app.
     func start() {
-        #if !DEBUG
-        guard controller == nil else { return }
+        guard AppCopy.isReleased, controller == nil else { return }
         let controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: self)
         self.controller = controller
         isRunning = true
@@ -48,7 +47,6 @@ final class AppUpdater: NSObject {
                 MainActor.assumeIsolated { self?.refresh() }
             },
         ]
-        #endif
     }
 
     /// Also brings up a version that was found before.

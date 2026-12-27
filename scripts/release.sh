@@ -51,7 +51,7 @@ mkdir -p "$OUT/feed" "$OUT/disk"
 echo "Building immac $VERSION ($BUILD)"
 xcodebuild archive -quiet -project immac.xcodeproj -scheme immac -configuration Release \
     -destination "generic/platform=macOS" -derivedDataPath "$DERIVED" -archivePath "$ARCHIVE" \
-    MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD"
+    -allowProvisioningUpdates MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD"
 
 export_options() {
     cat > "$OUT/export.plist" <<PLIST

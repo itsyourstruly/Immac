@@ -230,9 +230,10 @@ enum JustifiedPhotoLayoutEngine {
                 if isMultiSelect && rowHasSelection {
                     // Multi-select non-overlapping layout:
                     // Reduce side margins, expand selected items clearly (~7%), add breathing room
-                    // between adjacent tiles and vertically so selected tiles NEVER overlap each other.
-                    let rowSpacing = spacing + 4.0
-                    let rowGaps = CGFloat(max(0, rowCount - 1)) * rowSpacing
+                    // vertically and between two selected neighbors. All other gaps stay as they are.
+                    let isSelected = rowRange.map { selectedIds.contains(items[$0].id) }
+                    let gaps = zip(isSelected, isSelected.dropFirst()).map { $0 && $1 ? spacing + 4 : spacing } + [0]
+                    let rowGaps = gaps.reduce(0, +)
                     let multiScale: CGFloat = 1.07
                     let extraVerticalPad: CGFloat = 7.0
 
@@ -294,7 +295,7 @@ enum JustifiedPhotoLayoutEngine {
                                 )
                             }
                         }
-                        cursorX += itemWidth + rowSpacing
+                        cursorX += itemWidth + gaps[localIdx]
                     }
 
                     cursorY += selectedHeight + spacing + extraVerticalPad

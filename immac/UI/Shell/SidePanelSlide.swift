@@ -482,6 +482,17 @@ struct WindowDragArea: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
+extension View {
+    /// The first row of the panel. With the toolbar's height it lies next to the toolbar, at the very top of the window, and
+    /// its empty parts move the window. Without, it stays below the strip where the toolbar shows up in full screen.
+    func sidePanelHeader(titlebarHeight: CGFloat?) -> some View {
+        frame(height: titlebarHeight.map { max($0, 36) })
+            .padding(.horizontal, 16)
+            .background { if titlebarHeight != nil { WindowDragArea() } }
+            .padding(.top, titlebarHeight == nil ? 16 : 0)
+    }
+}
+
 /// The top of the panel moves the window, like the toolbar next to it.
 private final class SidePanelTitlebar: NSView {
     override func mouseDown(with event: NSEvent) {

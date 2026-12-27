@@ -51,64 +51,82 @@ enum KeychainError: LocalizedError, Sendable {
     }
 }
 
+/// Where this copy of immac comes from.
+enum AppCopy {
+    /// Signed for the download page with Developer ID, not run from Xcode. The build configuration doesn't tell, because
+    /// Xcode can run the Release one too.
+    static let isReleased: Bool = {
+        var code: SecCode?
+        var requirement: SecRequirement?
+        let developerID = "anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13]"
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString(developerID as CFString, [], &requirement) == errSecSuccess else { return false }
+        return SecCodeCheckValidity(code, [], requirement) == errSecSuccess
+    }()
+}
+
+/// Keeps sign-ins in the data protection keychain. All copies of immac from the same developer team may read them there, and macOS
+/// never asks the person about it. That takes the keychain access group in the entitlements.
 final class KeychainManager: Sendable {
     static let shared = KeychainManager()
 
     private let service: String
     private let account: String
 
-    /// Copies run from Xcode are signed in another way than released ones, and macOS asks the person before one of the two
-    /// may read what the other has saved. So each keeps a sign-in of its own.
-    static func service(_ name: String) -> String {
-        #if DEBUG
-        name
-        #else
-        name + ".release"
-        #endif
-    }
-
-    init(service: String = KeychainManager.service("amo.immac.credentials"), account: String = "activeAccount") {
+    init(service: String = "amo.immac.credentials", account: String = "activeAccount") {
         self.service = service
         self.account = account
+    }
+
+    private var item: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecUseDataProtectionKeychain as String: true
+        ]
+    }
+
+    /// Where immac kept it up to 1.0.1: in the login keychain. There macOS asks the person before a copy that is signed in another
+    /// way may read it, so this is only ever the item that this kind of copy has saved itself.
+    private var oldItem: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: AppCopy.isReleased ? service + ".release" : service,
+            kSecAttrAccount as String: account,
+            kSecUseDataProtectionKeychain as String: false
+        ]
     }
 
     func save(_ credentials: StoredCredentials) throws {
         guard let data = try? JSONEncoder().encode(credentials) else {
             throw KeychainError.encodingFailed
         }
-
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-
+        // The Finder extension also works while the Mac is locked
         let attributes: [String: Any] = [
-            kSecValueData as String: data
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
         ]
-
-        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if updateStatus == errSecItemNotFound {
-            var addQuery = query
-            addQuery[kSecValueData as String] = data
-            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-            guard addStatus == errSecSuccess else {
-                throw KeychainError.unexpectedStatus(addStatus)
-            }
-        } else if updateStatus != errSecSuccess {
-            throw KeychainError.unexpectedStatus(updateStatus)
+        var status = SecItemUpdate(item as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            status = SecItemAdd(item.merging(attributes) { $1 } as CFDictionary, nil)
         }
+        guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
+        SecItemDelete(oldItem as CFDictionary)
     }
 
     func load() throws -> StoredCredentials? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
+        if let credentials = try load(item) { return credentials }
+        guard let credentials = try load(oldItem) else { return nil }
+        // Still good if it can't be moved now. The next start tries again.
+        try? save(credentials)
+        return credentials
+    }
 
+    private func load(_ item: [String: Any]) throws -> StoredCredentials? {
+        var query = item
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound {
@@ -125,14 +143,18 @@ final class KeychainManager: Sendable {
     }
 
     func delete() throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
+        // Both, or signing out would bring the old one back
+        let statuses = [oldItem, item].map { SecItemDelete($0 as CFDictionary) }
+        for status in statuses where status != errSecSuccess && status != errSecItemNotFound {
             throw KeychainError.unexpectedStatus(status)
         }
     }
+
+    /// For the self-test: puts it where immac kept it up to 1.0.1, and tells whether there is one.
+    func saveOld(_ credentials: StoredCredentials) -> Bool {
+        guard let data = try? JSONEncoder().encode(credentials) else { return false }
+        return SecItemAdd(oldItem.merging([kSecValueData as String: data]) { $1 } as CFDictionary, nil) == errSecSuccess
+    }
+
+    var hasOld: Bool { SecItemCopyMatching(oldItem as CFDictionary, nil) == errSecSuccess }
 }

@@ -5,6 +5,9 @@ struct AssetInfoInspectorView: View {
     let asset: AssetRecord
     @Bindable var appState: AppState
 
+    /// The toolbar's height when the first row lies next to it, at the very top of the window.
+    var titlebarHeight: CGFloat?
+
     @State private var detailedDTO: AssetResponseDTO?
     @State private var people: [PersonDTO] = []
     @State private var hasOpened = false
@@ -21,23 +24,37 @@ struct AssetInfoInspectorView: View {
     @State private var isEditingLocation = false
 
     var body: some View {
+        VStack(spacing: 0) {
+            header
+            details
+        }
+    }
+
+    private var header: some View {
+        HStack {
+            Text("Info")
+                .font(.headline)
+                .allowsHitTesting(false)
+            Spacer()
+            Button {
+                withAnimation(.spring(duration: 0.22, bounce: 0.0)) {
+                    appState.showInspector = false
+                }
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            // A plain one would leave its clicks to the drag area behind it
+            .buttonStyle(.borderless)
+            .help("Close Info (I)")
+            .accessibilityLabel("Close Info")
+        }
+        .sidePanelHeader(titlebarHeight: titlebarHeight)
+    }
+
+    private var details: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    Text("Info")
-                        .font(.headline)
-                    Spacer()
-                    Button {
-                        withAnimation(.spring(duration: 0.22, bounce: 0.0)) {
-                            appState.showInspector = false
-                        }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-
                 // File summary
                 VStack(alignment: .leading, spacing: 4) {
                     Text(detailedDTO?.originalFileName ?? asset.originalFileName ?? asset.id)
