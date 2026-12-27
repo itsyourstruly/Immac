@@ -86,6 +86,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let syncMenuItem = NSMenuItem(title: "Sync Now", action: #selector(handleSyncNow), keyEquivalent: "")
     private let lastSyncedItem = NSMenuItem(title: "Last synced: Never", action: nil, keyEquivalent: "")
     private let linesSeparator = NSMenuItem.separator()
+    private let updateItem = NSMenuItem(title: "", action: #selector(handleUpdate), keyEquivalent: "")
     /// One for each kind, so a line that changes while the menu is open still does what it says.
     private var lineItems: [MenuBarActivity.Kind: NSMenuItem] = [:]
     private var refreshTimer: Timer?
@@ -426,9 +427,19 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        updateItem.target = self
+        menu.addItem(updateItem)
+        updateUpdateItem()
+
         let quitItem = NSMenuItem(title: "Quit", action: #selector(handleQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
+    }
+
+    /// Shown only while a new version waits.
+    func updateUpdateItem() {
+        updateItem.isHidden = AppUpdater.shared.waitingVersion == nil
+        updateItem.title = AppUpdater.shared.title
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -591,6 +602,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         Task { @MainActor in
             await appState.syncNow()
         }
+    }
+
+    @objc private func handleUpdate() {
+        AppUpdater.shared.check()
     }
 
     @objc private func handleQuit() {

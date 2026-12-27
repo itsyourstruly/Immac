@@ -26,6 +26,7 @@ final class FinderLocation {
     @ObservationIgnored private var domainObserver: (any NSObjectProtocol)?
     /// Whether macOS may know a location, so that nobody asks while the feature was never used.
     private static let addedKey = "finder.isAdded"
+    private static let name = "immac"
 
     /// Follows the setting and the sign-in. `nil` removes the location. The latest wish wins, one step at a time.
     func update(_ account: FinderAccount?) {
@@ -65,8 +66,9 @@ final class FinderLocation {
         keptFiles = nil
         let id = NSFileProviderDomainIdentifier(FinderLink.locationId(for: account.credentials))
         for other in try await Self.domains() where other.identifier != id { try await remove(other) }
-        if try await Self.domains().isEmpty {
-            let domain = NSFileProviderDomain(identifier: id, displayName: "Immich")
+        // Adding it again only changes the name
+        if try await Self.domains().first?.displayName != Self.name {
+            let domain = NSFileProviderDomain(identifier: id, displayName: Self.name)
             domain.supportsSyncingTrash = false
             UserDefaults.standard.set(true, forKey: Self.addedKey)
             try await NSFileProviderManager.add(domain)

@@ -19,7 +19,7 @@ final class FinderItem: NSObject, NSFileProviderItem {
         guard let entry, entry.parent != FinderStore.Folder.root else { return .rootContainer }
         return NSFileProviderItemIdentifier(entry.parent)
     }
-    var filename: String { entry?.name ?? "Immich" }
+    var filename: String { entry?.name ?? "immac" }
 
     var contentType: UTType {
         guard let entry, !entry.isFolder else { return .folder }

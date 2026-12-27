@@ -118,6 +118,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onOpenSettings: { [weak self] in self?.showSettings() }
         )
         statusBarController?.setVisible(appState.settings.isMenuBarIconShown)
+        let updater = AppUpdater.shared
+        updater.canWaitInMenuBar = { [weak self, weak appState] in
+            guard let self, let appState else { return false }
+            return appState.settings.isMenuBarIconShown && !self.hasVisibleWindow
+        }
+        updater.onWaitingVersionChanged = { [weak self] _ in self?.statusBarController?.updateUpdateItem() }
+        updater.start()
         if let statusBarController { widget = WidgetUpdater(appState: appState, statusBar: statusBarController) }
         dropPopup = DropPopupController(
             appState: appState,

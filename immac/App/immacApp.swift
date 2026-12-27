@@ -33,6 +33,10 @@ struct immacApp: App {
             SettingsWindowView(appState: appState)
         }
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button(AppUpdater.shared.title) { AppUpdater.shared.check() }
+                    .disabled(!AppUpdater.shared.canCheck)
+            }
             CommandGroup(after: .undoRedo) {
                 if let step = appState.lastUndo {
                     Button("Undo \(step.title)") { appState.undoLastChange() }

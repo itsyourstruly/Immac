@@ -230,6 +230,25 @@ private struct UploadSettingsTab: View {
     }
 }
 
+private struct UpdateSettingsSection: View {
+    var body: some View {
+        @Bindable var updater = AppUpdater.shared
+        Section("Updates") {
+            Toggle("Check for Updates Automatically", isOn: $updater.checksAutomatically)
+                .disabled(!updater.isRunning)
+            LabeledContent("Version \(AppUpdater.currentVersion)") {
+                Button(updater.title) { updater.check() }
+                    .disabled(!updater.canCheck)
+            }
+            Text(updater.isRunning
+                ? "Asks GitHub once a day whether there is a new version, and asks you before installing it."
+                : "Updates are off in copies run from Xcode.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 private struct BackgroundMenuBarSettingsTab: View {
     @Bindable var appState: AppState
     @State private var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
@@ -310,6 +329,8 @@ private struct BackgroundMenuBarSettingsTab: View {
                     .font(.caption)
                     .foregroundStyle(.red)
             }
+
+            UpdateSettingsSection()
 
             dropPopupSection
 
@@ -668,6 +689,9 @@ private struct AppearanceSettingsTab: View {
         @Bindable var settings = appState.settings
         VStack(alignment: .leading, spacing: 10) {
             AppIconPicker(style: $settings.iconStyle)
+            Text("Shows in the Dock while immac is running. Otherwise, the Dock shows the blue icon.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Divider()
 
             Text("Sidebar")

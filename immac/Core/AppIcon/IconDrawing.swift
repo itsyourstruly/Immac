@@ -100,7 +100,7 @@ final class IconTheme: NSObject {
 
     private let onChange: @MainActor () -> Void
 
-    /// Lives as long as the app or the plug-in.
+    /// Lives as long as the app.
     init(onChange: @escaping @MainActor () -> Void) {
         self.onChange = onChange
         super.init()

@@ -1,7 +1,7 @@
 import AppKit
 import Observation
 
-/// Shows the icon chosen in Settings > Appearance in the Dock while immac runs. The Dock plug-in does it the rest of the time.
+/// Shows the icon chosen in Settings > Appearance in the Dock while immac runs. Once it quits, the Dock goes back to the built-in icon.
 @MainActor
 final class AppIconController {
     private let settings: AppSettings
@@ -25,7 +25,6 @@ final class AppIconController {
 
     private func update() {
         let style = settings.iconStyle, isDark = IconTheme.isDark
-        if IconStyle.shared != style { IconStyle.shared = style }
         guard shown == nil || shown! != (style, isDark) else { return }
         // The icon built into the app follows the Mac by itself
         if style != .standard {

@@ -15,13 +15,19 @@
 			</array>
 		</dict>
 	</array>
+	<key>SUFeedURL</key>
+	<string>https://github.com/itsyourstruly/Immac/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>vUPYeY6Xwywp6UtKN3dGGaweCtjdvd+RzjPhzzGl9ks=</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUEnableInstallerLauncherService</key>
+	<true/>
 	<key>LSEnvironment</key>
 	<dict>
 		<key>MallocSpaceEfficient</key>
 		<string>1</string>
 	</dict>
-	<key>NSDockTilePlugIn</key>
-	<string>immacDock.docktileplugin</string>
 	<key>NSServices</key>
 	<array>
 		<dict>

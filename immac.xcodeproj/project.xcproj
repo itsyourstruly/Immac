@@ -18,6 +18,13 @@
         "up-to-next-major-version": "7.0.0",
       },
     },
+    {
+      "kind": "remote",
+      "repository": "https://github.com/sparkle-project/Sparkle",
+      "version": {
+        "up-to-next-major-version": "2.11.1",
+      },
+    },
   ],
   "files": [
     {
@@ -46,12 +53,6 @@
             "Core/AppIcon/IconStyle.swift",
             "Core/Widget/WidgetSnapshot.swift",
           ],
-        }, {
-          "target": "immacDock",
-          "inclusions": [
-            "Core/AppIcon/IconDrawing.swift",
-            "Core/AppIcon/IconStyle.swift",
-          ],
         },
       ],
     }, {
@@ -69,7 +70,6 @@
         },
       ],
     },
-    { "kind": "folder", "path": "immacDock", "target-membership": [ "immacDock" ] },
     {
       "kind": "folder",
       "path": "immacWidget",
@@ -91,7 +91,6 @@
         { "path": "<PRODUCTS>/immac.app", "id": "F042B97A30DB1C1600B59314", "type": "wrapper.application", "index": false },
         { "path": "<PRODUCTS>/immacFinder.appex", "id": "F042B97A30DB1C1600B59315", "type": "wrapper.app-extension", "index": false, "target-membership": [ { "build-phase": "immac/copy/Embed Foundation Extensions", "code-sign-on-copy": true, "header-preservation": "remove-on-copy" } ] },
         { "path": "<PRODUCTS>/immacWidget.appex", "id": "F042B97A30DB1C1600B59317", "type": "wrapper.app-extension", "index": false, "target-membership": [ { "build-phase": "immac/copy/Embed Foundation Extensions", "code-sign-on-copy": true, "header-preservation": "remove-on-copy" } ] },
-        { "path": "<PRODUCTS>/immacDock.docktileplugin", "id": "F042B97A30DB1C1600B59316", "type": "wrapper.cfbundle", "index": false, "target-membership": [ { "build-phase": "immac/copy/Embed Dock Plug-in", "code-sign-on-copy": true, "header-preservation": "remove-on-copy" } ] },
       ],
     },
   ],
@@ -102,7 +101,6 @@
       "product": "Products/immac.app",
       "product-type": "application",
       "dependencies": [
-        "immacDock",
         "immacFinder",
         "immacWidget",
       ],
@@ -114,16 +112,17 @@
           "kind": "copy",
           "name": "Embed Foundation Extensions",
           "bundle-base-path": "plugins-directory",
-        }, {
-          "kind": "copy",
-          "name": "Embed Dock Plug-in",
-          "bundle-base-path": "plugins-directory",
         },
       ],
       "package-product-members": [
         {
           "package": "GRDB.swift",
           "product-name": "GRDB",
+          "build-phase": { "build-phase": "frameworks" },
+        },
+        {
+          "package": "Sparkle",
+          "product-name": "Sparkle",
           "build-phase": { "build-phase": "frameworks" },
         },
       ],
@@ -189,7 +188,7 @@
         "ENABLE_USER_SELECTED_FILES": "readonly",
         "GENERATE_INFOPLIST_FILE": "YES",
         "INFOPLIST_FILE": "immacFinder/Info.plist",
-        "INFOPLIST_KEY_CFBundleDisplayName": "Immich",
+        "INFOPLIST_KEY_CFBundleDisplayName": "immac",
         "INFOPLIST_KEY_NSHumanReadableCopyright": "",
         "LD_RUNPATH_SEARCH_PATHS": [
           "$(inherited)",
@@ -242,33 +241,6 @@
         "SWIFT_EMIT_LOC_STRINGS": "YES",
         "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY": "YES",
         "SWIFT_VERSION": "6.0",
-      },
-    }, {
-      "name": "immacDock",
-      "id": "F042B97930DB1C1600B59316",
-      "product": "Products/immacDock.docktileplugin",
-      "product-type": "bundle",
-      "build-phases": [
-        "compile-sources",
-        "frameworks",
-        "resources",
-      ],
-      "build-settings": {
-        "CODE_SIGN_STYLE": "Automatic",
-        "CURRENT_PROJECT_VERSION": "1",
-        "DEVELOPMENT_TEAM": "674BLKXUR9",
-        "ENABLE_HARDENED_RUNTIME": "YES",
-        "GENERATE_INFOPLIST_FILE": "YES",
-        "INFOPLIST_KEY_NSHumanReadableCopyright": "",
-        "INFOPLIST_KEY_NSPrincipalClass": "ImmacDockTilePlugIn",
-        "MARKETING_VERSION": "1.0",
-        "PRODUCT_BUNDLE_IDENTIFIER": "amo.immac.dock",
-        "PRODUCT_NAME": "$(TARGET_NAME)",
-        "SKIP_INSTALL": "YES",
-        "SWIFT_APPROACHABLE_CONCURRENCY": "YES",
-        "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY": "YES",
-        "SWIFT_VERSION": "6.0",
-        "WRAPPER_EXTENSION": "docktileplugin",
       },
     },
   ],
