@@ -57,7 +57,17 @@ final class KeychainManager: Sendable {
     private let service: String
     private let account: String
 
-    init(service: String = "amo.immac.credentials", account: String = "activeAccount") {
+    /// Copies run from Xcode are signed in another way than released ones, and macOS asks the person before one of the two
+    /// may read what the other has saved. So each keeps a sign-in of its own.
+    static func service(_ name: String) -> String {
+        #if DEBUG
+        name
+        #else
+        name + ".release"
+        #endif
+    }
+
+    init(service: String = KeychainManager.service("amo.immac.credentials"), account: String = "activeAccount") {
         self.service = service
         self.account = account
     }

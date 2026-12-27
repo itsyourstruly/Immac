@@ -12,7 +12,7 @@ final class FinderLibrary: Sendable {
 
     /// Looking around because Finder is in use happens this often at most.
     private static let pause: TimeInterval = 300
-    private static let keychainService = "amo.immac.finder.credentials"
+    private static let keychainService = KeychainManager.service("amo.immac.finder.credentials")
 
     private let id: String
     private let manager: Handed<NSFileProviderManager?>
