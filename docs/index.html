@@ -39,6 +39,9 @@
   .download:hover { background: color-mix(in srgb, var(--button) 86%, var(--b4)); }
   a:focus-visible { outline: 3px solid var(--b3); outline-offset: 4px; border-radius: 6px; }
   a.download:focus-visible { border-radius: 999px; }
+  .get { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.1rem; }
+  .version { padding: .5rem 0; font-size: 1rem; color: var(--soft); text-underline-offset: .2em; }
+  .version:hover { color: var(--ink); }
   .needs { margin-top: 1rem; font-size: 1rem; color: var(--soft); }
   .fan { width: 100%; max-width: 32rem; justify-self: center; overflow: visible; }
   .fan g { animation: open 1.1s cubic-bezier(.2, .8, .2, 1) backwards; }
@@ -83,7 +86,10 @@
   <div>
     <h1>immac</h1>
     <p class="what">A native Mac app for the photos on your own Immich server.</p>
-    <a class="download" href="https://github.com/itsyourstruly/Immac/releases/latest/download/immac.dmg">Download for macOS</a>
+    <p class="get">
+      <a class="download" href="https://github.com/itsyourstruly/Immac/releases/latest/download/immac.dmg">Download for macOS</a>
+      <a class="version" href="https://github.com/itsyourstruly/Immac/releases">v1.0.1</a>
+    </p>
     <p class="needs">Needs macOS 15 and Immich 2.6, or later.</p>
   </div>
   <svg class="fan" viewBox="2 2 96 90" aria-hidden="true">
@@ -181,5 +187,12 @@
   </section>
 </main>
 <footer>Unofficial, and not made by the Immich team. <a href="https://github.com/itsyourstruly/Immac">Source on GitHub</a></footer>
+<script>
+  // Shows the newest release. Without an answer from GitHub, the version written above stays.
+  fetch("https://api.github.com/repos/itsyourstruly/Immac/releases/latest")
+    .then(answer => answer.ok ? answer.json() : {})
+    .then(release => { if (release.tag_name) document.querySelector(".version").textContent = release.tag_name; })
+    .catch(() => {});
+</script>
 </body>
 </html>
