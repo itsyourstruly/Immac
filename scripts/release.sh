@@ -24,7 +24,8 @@ fail() { echo "error: $*" >&2; exit 1; }
 [[ "$MODE" == "" || "$MODE" == "--publish" || "$MODE" == "--local" ]] || fail "unknown option $MODE"
 [[ -f "$NOTES" ]] || fail "write $NOTES first"
 if [[ "$MODE" != "--local" ]]; then
-    [[ -z "$(git status --porcelain)" ]] || fail "commit your changes first, so the release matches the code"
+    # Xcode changes xcuserdata all the time, and it isn't part of the app
+    [[ -z "$(git status --porcelain -- . ':!*xcuserdata*')" ]] || fail "commit your changes first, so the release matches the code"
 fi
 if [[ "$MODE" == "--publish" ]]; then
     git fetch --quiet origin main
